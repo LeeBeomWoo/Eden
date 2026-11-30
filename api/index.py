@@ -928,7 +928,7 @@ def reset_verification_state(source_id, target_user_id=None):
     return target_user_id
 
 def complete_verification_state(source_id, target_user_id=None):
-    """관리자가 '/ㅇㅈ 퇴장' 또는 '/ㅇㅈ ㅌㅈ'을 입력했을 때, 진행 중이던 인증 상태를 '완료'로 종료합니다.
+    """관리자가 '/ㅇㅈ 퇴장', '/ㅇㅈ ㅌㅈ' 또는 '/ㅌㅈ'를 입력했을 때, 진행 중이던 인증 상태를 '완료'로 종료합니다.
     - target_user_id를 명시하지 않으면 현재 room_state에 기록된 '최근 대상' 유저를 대상으로 합니다.
       (같은 방에 진행 중인 사람이 여러 명이면 한 번 입력할 때마다 가장 최근 사람부터 차례로 완료됩니다)
     - 반환값: 실제로 완료 처리된 user_id (없으면 None)
@@ -2398,6 +2398,17 @@ def handle_message(event):
     # 그 외 슬래시(/)로 시작하는 일반 명령어(DB 키워드로 등록된 멘트 포함)만 동작한다.
     is_admin_room = is_admin_group(source_id) or is_super_dm(event)
 
+    # ✨ [추가됨] 'ㅌㅈ' (슬래시 없이): 등록된 관리자/인증자가 신입방에서 입력하면 진행 중이던 인증을 '완료'로 처리.
+    #   멘트/응답은 보내지 않음. 신입방의 '마지막 입장자만 반응' 규칙보다 먼저 처리해야 인증자가 입력해도 먹힘.
+    #   인증자가 아닌 사람이 입력한 'ㅌㅈ'는 여기서 아무것도 하지 않고 기존 흐름을 그대로 탐.
+    if (user_message == "ㅌㅈ" and not is_admin_room
+            and getattr(event.source, "type", "") in ("group", "room") and is_verifier(user_id)):
+        try:
+            complete_verification_state(source_id)
+        except Exception as e:
+            print(f"ㅌㅈ 완료 처리 중 에러(무시): {e}")
+        return
+
     # 관리자 명령어('.', '/')가 아닌 일반 채팅에 한해 검증을 진행합니다.
     # (시트에 등록된 방은 마지막 입장 유저만, 1:1/미등록 그룹은 제출자 각자 진행)
     if not (user_message == "." or user_message.startswith("/")):
@@ -2563,15 +2574,19 @@ def handle_message(event):
                 line_bot_api.reply_message_with_http_info(ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=reply_text)]))
             return
 
-        # 진행 중이던 인증을 완료 처리: /인증 퇴장, /ㅇㅈ 퇴장, /인증 ㅌㅈ, /ㅇㅈ ㅌㅈ
+        # 진행 중이던 인증을 완료 처리: /인증 퇴장, /ㅇㅈ 퇴장, /인증 ㅌㅈ, /ㅇㅈ ㅌㅈ (퇴장 멘트 발송)
+        # ✨ [추가됨] /ㅌㅈ 단독: 같은 완료 처리를 하되 퇴장 멘트는 보내지 않음 (완료 처리 성공 시 무반응)
         complete_trigger = (
             cmd_prefix in ("인증", "ㅇㅈ") and len(parts) >= 2 and parts[1].strip() in ("퇴장", "ㅌㅈ")
         )
-        if complete_trigger:
+        silent_complete_trigger = (cmd_prefix == "ㅌㅈ" and len(parts) == 1)
+        if complete_trigger or silent_complete_trigger:
             if not is_verifier(user_id):
                 return   # 제어명령: 등록된 관리자/인증자만. (여기서 막지 않으면 아래 키워드 검색으로 '퇴장' 멘트가 나가버림)
             completed_user_id = complete_verification_state(source_id)
             if completed_user_id:
+                if silent_complete_trigger:
+                    return   # 멘트 없이 완료 처리만
                 reply_text = search_keyword("퇴장") or search_keyword("ㅌㅈ") or "✅ 인증 상태를 완료로 변경했습니다."
             else:
                 reply_text = "❌ 현재 이 방에서 인증 진행 중인 신입 유저를 찾을 수 없습니다."
