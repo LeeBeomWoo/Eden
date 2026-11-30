@@ -1276,6 +1276,86 @@ def get_validation_row(user_id, fields="*"):
     return (res.data[0] if res and res.data else {}) or {}
 
 
+# ✨ [추가됨] 관리자방 조회(/N번방 확인, /닉네임 확인)에 보여줄 '재입장 횟수'
+#   '입장'의 기준 = 인증이 완료까지 이루어진 경우 (status가 '완료' 또는 '기존멤버'). 중간에 끊긴 입장은 세지 않습니다.
+#   - details.completed_count: '이번 기록 이전' 시도들 중 완료된 입장 수. 같은 유저가 양식을 다시 제출(재입장)할 때,
+#     직전 시도가 '완료'였으면 +1 해서 이어받습니다. (수정 재제출은 건드리지 않음)
+#   - 현재 status가 완료면 이번 시도도 완료 입장 1건으로 더합니다.
+#   - 이 기능 배포 전 기록(completed_count 없음)은 입장일/재시도횟수로 '이전 시도는 모두 완료'라고 가정한 추정치입니다.
+COMPLETED_STATUSES = ("완료", "기존멤버")
+
+
+def _unique_entry_dates(entry_date):
+    dates = []
+    for d in re.split(r"[,，;/\n]+", str(entry_date or "")):
+        d = d.strip()
+        if d and d not in dates:
+            dates.append(d)
+    return dates
+
+
+def _legacy_prior_attempts(entry_date, retry_count):
+    """completed_count가 없는 예전 기록: 이번(최근) 시도를 뺀 이전 시도 수 (입장일 건수/재시도횟수 중 큰 값 - 1)."""
+    try:
+        retry = int(retry_count or 1)
+    except (TypeError, ValueError):
+        retry = 1
+    return max(max(len(_unique_entry_dates(entry_date)), retry) - 1, 0)
+
+
+def calc_reentry_info(status, details, entry_date, retry_count):
+    """완료 기준 재입장 정보를 dict로 돌려줍니다.
+    completed: 완료된 입장 수 / reentry: 재입장 횟수(완료 입장 - 1, 최소 0) /
+    in_progress: 현재 시도가 아직 완료 전인지 / estimated: 예전 기록이라 추정치인지"""
+    d = _load_details(details)
+    cc = d.get('completed_count')
+    estimated = False
+    if cc is None:
+        cc = _legacy_prior_attempts(entry_date, retry_count)
+        estimated = cc > 0
+    try:
+        cc = int(cc)
+    except (TypeError, ValueError):
+        cc = 0
+    current_done = str(status or "").strip() in COMPLETED_STATUSES
+    completed = cc + (1 if current_done else 0)
+    return {
+        "completed": completed,
+        "reentry": max(completed - 1, 0),
+        "in_progress": not current_done,
+        "estimated": estimated,
+    }
+
+
+def format_reentry_line(status, details, entry_date, retry_count, prefix=""):
+    info = calc_reentry_info(status, details, entry_date, retry_count)
+    n = info["completed"]
+    est = " (과거 기록 기준 추정)" if info["estimated"] else ""
+    if info["in_progress"]:
+        if n == 0:
+            return f"{prefix}🆕 첫 인증입니다 (완료된 입장 기록 없음)"
+        return f"{prefix}🔁 입장 기록 {n}회 있음{est} · {n + 1}번째 인증 중"
+    if n <= 1:
+        return f"{prefix}🔁 첫 입장 완료 (재입장 기록 없음){est}"
+    return f"{prefix}🔁 입장 기록 {n}회 완료 (재입장 {n - 1}회){est}"
+
+
+def build_reentry_text_for_user(user_id):
+    """user_id의 DB 기록으로 재입장 횟수 줄을 만듭니다. 기록이 없으면 이력 없음, 조회 실패면 안내 문구."""
+    if not supabase or not user_id:
+        return "🔁 재입장 횟수: 조회 불가 (DB 연결 없음)"
+    res = supabase_execute(
+        lambda: supabase.table('user_validations').select('status, details, entry_date, retry_count').eq('user_id', user_id).execute(),
+        label="재입장 횟수 조회"
+    )
+    if res is None:
+        return "🔁 재입장 횟수: 조회 실패 (잠시 후 다시 시도해 주세요)"
+    if not res.data:
+        return "🆕 첫 인증입니다 (이전 기록 없음)"
+    r = res.data[0] or {}
+    return format_reentry_line(r.get('status'), r.get('details'), r.get('entry_date'), r.get('retry_count'))
+
+
 def get_current_display_name(source_id, user_id):
     """신입의 현재 LINE 그룹 표시 닉네임을 조회합니다. 조회 실패 시 빈 문자열."""
     try:
@@ -2865,6 +2945,10 @@ def handle_message(event):
                     else:
                         txt = f"ℹ️ [{room_name_input}] 현재 진행 상태: {status}"
 
+                    # ✨ [추가됨] 재입장 횟수 (인증이 완료까지 이루어진 입장만 집계)
+                    if txt and tracked_user_id:
+                        txt = f"{txt}\n\n{build_reentry_text_for_user(tracked_user_id)}"
+
                     # ✨ 음성검증까지 확인되었는지 여부 + 확인된 시점이라면 그 확인 내용을 함께 출력
                     if txt and tracked_user_id:
                         txt = f"{txt}\n\n{format_voice_check_status(tracked_user_id)}"
@@ -3260,6 +3344,15 @@ def handle_message(event):
                             **{k: prev_d.get(k) for k, _ in DIFF_DETAIL_FIELDS},
                         })
                     update_data_details["history"] = history[-5:]
+                    # ✨ [추가됨] 완료 기준 입장 수 이어받기: 재입장(수정 재제출 아님)이면 직전 시도가 '완료'였을 때 +1
+                    _cc = prev_d.get('completed_count')
+                    if is_edit_resubmission:
+                        if _cc is not None:
+                            update_data_details["completed_count"] = _cc
+                    else:
+                        if _cc is None:   # 이 기능 배포 전 기록: 이전 시도는 모두 완료였다고 가정해 시작값을 추정
+                            _cc = _legacy_prior_attempts(prev.get('entry_date'), prev.get('retry_count'))
+                        update_data_details["completed_count"] = int(_cc) + (1 if str(prev.get('status') or '').strip() in COMPLETED_STATUSES else 0)
                     if prev_d.get('nick_changes'):
                         update_data_details["nick_changes"] = prev_d['nick_changes']
                         # 같은 세션에서 양식 내용만 고쳐 재제출했고 닉네임 양식 값이 그대로라면,
@@ -4082,6 +4175,7 @@ def format_nickname_history(nickname):
             f"\n[{i}] {r.get('nickname') or '-'} / {_year_label(r.get('birth_year'))}년생 / {r.get('gender') or '-'} / {r.get('region') or '-'}",
             f" - 유저ID: {('미상 (수동 등록 · 임시ID)' if uid.startswith(MANUAL_ID_PREFIX) else uid) or '-'}",
             f" - 상태: {r.get('status') or '-'} / 재시도 {r.get('retry_count') or 1}회 / 입장일: {r.get('entry_date') or '-'}",
+            format_reentry_line(r.get('status'), r.get('details'), r.get('entry_date'), r.get('retry_count'), prefix=" - "),
         ]
         if str(r.get('black_reason') or '').strip():
             lines.append(f" - 💀 블랙사유: {str(r.get('black_reason')).strip()}")
