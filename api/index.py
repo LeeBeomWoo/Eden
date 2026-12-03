@@ -2496,6 +2496,15 @@ def handle_message(event):
                 )
             return
 
+        # ✨ [추가됨] 신입방(등록된 1·2·3번 인증방)의 /ㅇㅈㅅㅈ, /인증시작 : 등록된 인증자만.
+        #   그 방의 마지막 입장자(프로필 조회 실패자 포함)의 인증을 시작.
+        if (not is_admin_room and command.replace(" ", "") in ("ㅇㅈㅅㅈ", "인증시작")
+                and getattr(event.source, "type", "") in ("group", "room") and is_registered_room(source_id)):
+            if not is_verifier(user_id):
+                return   # 제어명령: 등록된 관리자/인증자만 (그 외에는 무반응)
+            start_verification_for_last_joined(event, source_id)
+            return
+
         # ✨ [추가됨] /인증시작 : 방관리(DB/시트)에 등록되지 않은 '그룹'에서만 동작. 누구든 입력 가능.
         # 1번 양식을 출력하고 인증 세션을 엽니다. 세션을 처음 연 사람만 인증 대상에서 제외됩니다.
         if command.replace(" ", "") == "인증시작":
@@ -3552,8 +3561,8 @@ def handle_message(event):
 # ==========================================
 # [핸들러 2] 방 입장 이벤트 처리 핸들러
 # ==========================================
-def send_friend_add_guide(source_id, user_id, reply_token=None):
-    """친구추가 안내(/ㅇㅈ 1ㅂㅊㄱ, /ㅇㅈ 2ㅂㅊㄱ 멘트)를 보내고, 신입이 '시작'을 입력하면 처음부터 다시
+def send_friend_add_guide(source_id, user_id, reply_token=None, notice=None):
+    """정보 조회 불가 신입 안내(/ㅇㅈ ㅈㅂㄷㅇ + /ㅇㅈ 1ㅂㅊㄱ 멘트)를 보내고, 신입이 '시작'을 입력하면 처음부터 다시
     진행되도록 room_state를 pending_friend로 세팅합니다.
     - 먼저 reply로 시도하고, 실패하면 그룹으로 push(마지막 수단)로 보냅니다.
     반환값: 안내 발송 성공 여부"""
@@ -3561,14 +3570,15 @@ def send_friend_add_guide(source_id, user_id, reply_token=None):
         "status": "pending_friend"
     }, ttl=3600)
 
-    ment1 = search_keyword("1ㅂㅊㄱ")
-    ment2 = search_keyword("2ㅂㅊㄱ")
-    guide_messages = [TextMessage(text=t) for t in (ment1, ment2) if t]
-    if not guide_messages:
-        guide_messages = [TextMessage(text=(
+    # ✨ [변경됨] 프로필 정보를 가져올 수 없는 신입에게는 '/ㅇㅈ ㅈㅂㄷㅇ' + '/ㅇㅈ 1ㅂㅊㄱ' 멘트(DB 키워드)를 띄운다.
+    #   notice가 있으면 맨 앞에 먼저 보낸다. 두 멘트가 모두 DB에 없으면 기본 문구로 대체한다.
+    ments = [t for t in (search_keyword("ㅈㅂㄷㅇ"), search_keyword("1ㅂㅊㄱ")) if t]
+    if not ments:
+        ments = [(
             "저를 추가해주셔야 인증진행이 가능해요.\n"
             "친구추가 해주시고 채팅창에 '시작'이라고 입력해 주세요."
-        ))]
+        )]
+    guide_messages = [TextMessage(text=t) for t in ([notice] if notice else []) + ments]
 
     if reply_token:
         try:
@@ -3650,12 +3660,18 @@ def send_join_welcome(source_id, user_id, reply_token):
     try:
         with ApiClient(configuration) as api_client:
             line_bot_api = MessagingApi(api_client)
-            line_bot_api.reply_message_with_http_info(
-                ReplyMessageRequest(
-                    reply_token=reply_token,
-                    messages=[TextMessage(text=welcome_message)]
+            if reply_token:
+                line_bot_api.reply_message_with_http_info(
+                    ReplyMessageRequest(
+                        reply_token=reply_token,
+                        messages=[TextMessage(text=welcome_message)]
+                    )
                 )
-            )
+            else:
+                # ✨ [추가됨] 인증자방의 /ㅇㅈㅅㅈ·/인증시작 처럼 다른 방에서 시작시키는 경우(reply_token 없음) → 신입방으로 push
+                line_bot_api.push_message_with_http_info(
+                    PushMessageRequest(to=source_id, messages=[TextMessage(text=welcome_message)])
+                )
     except Exception as e:
         print(f"신입 안내 메시지 전송 실패 -> 친구추가 안내로 전환: {e}")
         # ✨ [추가됨] 입장 이벤트는 발생했는데 1번 멘트가 나가지 못한 경우:
@@ -3670,6 +3686,77 @@ def fetch_member_profile(line_bot_api, source, user_id):
     if group_id:
         return line_bot_api.get_group_member_profile(group_id, user_id)
     return None
+
+
+# ------------------------------------------------------------------
+# ✨ [추가됨] 마지막 입장자 기록 + 신입방(1·2·3번 인증방)의 /ㅇㅈㅅㅈ · /인증시작
+#   - 등록된 방에 신입이 입장할 때마다(프로필 조회 성공/실패와 무관하게) 방별로 "last_joined::<방ID>" 에 기록.
+#   - 그 방에서 인증자가 /ㅇㅈㅅㅈ 또는 /인증시작 을 입력하면 그 방의 마지막 입장자 인증을 시작한다.
+# ------------------------------------------------------------------
+LAST_JOINED_MAX_AGE = int(os.environ.get("LAST_JOINED_MAX_AGE", "86400"))   # 초. 이보다 오래된 입장 기록은 무시
+FRIEND_NOT_READY_NOTICE = "아직 동의와 친구추가 절차가 완료되지 않았습니다. 확인후 진행해 주세요"
+
+
+def _last_joined_key(room_id):
+    return f"last_joined::{room_id}"
+
+
+def record_last_joined(room_id, user_id):
+    try:
+        set_room_state(_last_joined_key(room_id), {"user_id": user_id, "_ts": time.time()})
+    except Exception as e:
+        print(f"마지막 입장자 기록 실패(무시): {e}")
+
+
+def get_last_joined(room_id):
+    """이 방의 마지막 입장자 user_id. 없거나 너무 오래됐으면 None."""
+    st = get_room_state(_last_joined_key(room_id))
+    if not st or not st.get("user_id"):
+        return None
+    if time.time() - float(st.get("_ts") or 0) > LAST_JOINED_MAX_AGE:
+        return None
+    return st["user_id"]
+
+
+def clear_last_joined_if(room_id, user_ids):
+    st = get_room_state(_last_joined_key(room_id))
+    if st and st.get("user_id") in user_ids:
+        del_room_state(_last_joined_key(room_id))
+
+
+def _fetch_profile_any(line_bot_api, room_id, user_id):
+    """그룹(C…)/멀티룸(R…) 멤버 프로필 조회. 조회 불가면 예외."""
+    if str(room_id).startswith("R"):
+        return line_bot_api.get_room_member_profile(room_id, user_id)
+    return line_bot_api.get_group_member_profile(room_id, user_id)
+
+
+def start_verification_for_last_joined(event, room_id):
+    """신입방에서 인증자가 /ㅇㅈㅅㅈ · /인증시작 입력: 이 방의 마지막 입장자의 인증을 시작한다.
+    - 프로필 조회가 되면 이 방에 1번 멘트(또는 끊긴 단계 이어가기)로 인증 시작
+    - 조회가 안 되면 안내문 + /ㅇㅈ ㅈㅂㄷㅇ + /ㅇㅈ 1ㅂㅊㄱ 멘트를 보내고 '시작' 대기(pending_friend)
+    (인증자방에는 따로 보고하지 않는다)"""
+    target_id = get_last_joined(room_id)
+    if not target_id:
+        with ApiClient(configuration) as api_client:
+            MessagingApi(api_client).reply_message_with_http_info(
+                ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(
+                    text="ℹ️ 인증을 시작할 최근 입장자를 찾을 수 없습니다.")])
+            )
+        return
+
+    profile_ok = True
+    try:
+        with ApiClient(configuration) as api_client:
+            _fetch_profile_any(MessagingApi(api_client), room_id, target_id)
+    except Exception as e:
+        profile_ok = False
+        print(f"마지막 입장자 프로필 조회 실패(친구추가/동의 미완료 추정): {e}")
+
+    if profile_ok:
+        send_join_welcome(room_id, target_id, event.reply_token)
+    else:
+        send_friend_add_guide(room_id, target_id, event.reply_token, notice=FRIEND_NOT_READY_NOTICE)
 
 
 @handler.add(FollowEvent)
@@ -3707,6 +3794,8 @@ def handle_member_joined(event):
         if not user_id:
             continue
 
+        record_last_joined(source_id, user_id)   # ✨ 프로필 조회 성공/실패와 무관하게 '마지막 입장자'로 기록
+
         # 신입 유저 프로필 조회 시도 (설정값/친구추가 여부 등으로 실패할 수 있음)
         try:
             with ApiClient(configuration) as api_client:
@@ -3736,6 +3825,7 @@ def handle_member_left(event):
         return
 
     left_user_ids = {m.user_id for m in event.left.members if getattr(m, 'user_id', None)}
+    clear_last_joined_if(source_id, left_user_ids)   # ✨ 마지막 입장자가 나갔으면 기록 삭제
 
     room_state = get_room_state(source_id)
     tracked_user_id = room_state.get('user_id') if room_state else None
