@@ -1767,13 +1767,111 @@ def parse_signup_form(text):
     return data
 
 
+def _sheet_update(ws, range_name, values, extra_rows=200):
+    """ws.update 래퍼. 시트 행 수가 모자라(exceeds grid limits) 쓰기가 실패하면
+    행을 extra_rows개 늘린 뒤 한 번만 다시 시도합니다. (시트가 꽉 찼을 때 신규 기록이 조용히 누락되는 문제 방지)"""
+    try:
+        ws.update(range_name=range_name, values=values)
+    except Exception as e:
+        if "exceeds grid limits" in str(e).lower():
+            ws.add_rows(extra_rows)
+            ws.update(range_name=range_name, values=values)
+        else:
+            raise
+
+
+def push_db_missing_to_sheet(preview=False):
+    """DB(user_validations)에는 있는데 '검증' 시트(E열 유저ID)에는 없는 유저를 시트 맨 아래에 추가합니다.
+    - 시트 수동행에서 만들어진 임시ID(BL_...)는 이미 시트에 있는 행이므로 건너뜁니다.
+    - 열 배치는 양식 제출 때와 같습니다: A:H / K:L / M:S / T:U (I, J열은 건드리지 않음).
+    - K:U를 먼저 쓰고 마지막에 A:H(E열 유저ID)를 써서, 중간에 실패해도 다시 실행하면 이어서 채워집니다.
+    - preview=True면 시트에 쓰지 않고 대상만 보여줍니다."""
+    if not supabase:
+        return "⚠️ DB 연결이 없습니다."
+    if not validation_sheet:
+        return "⚠️ '검증' 시트에 연결되지 않았습니다."
+
+    db_rows = get_all_supabase_data('user_validations')
+    if not db_rows:
+        return "ℹ️ DB에 검증 기록이 없습니다."
+
+    def _s(v):
+        return "" if v is None else str(v)
+
+    with sheet_sync_lock(timeout=60, wait_time=15):
+        all_data = validation_sheet.get_all_values()
+        if not all_data:
+            return "⚠️ '검증' 시트가 비어 있습니다 (1행 헤더가 필요합니다)."
+
+        sheet_ids = {str(r[4]).strip() for r in all_data[1:] if len(r) > 4 and str(r[4]).strip()}
+        missing, skipped_manual = [], 0
+        for r in db_rows:
+            uid = str(r.get('user_id') or '').strip()
+            if not uid or uid in sheet_ids:
+                continue
+            if uid.startswith(MANUAL_ID_PREFIX):
+                skipped_manual += 1
+                continue
+            missing.append(r)
+        missing.sort(key=lambda r: _s(r.get('entry_date'))[:10])
+        already = len(db_rows) - len(missing) - skipped_manual
+
+        if not missing:
+            return (f"✅ 시트에 없는 DB 기록이 없습니다.\n"
+                    f"- DB {len(db_rows)}명 / 시트에 이미 있음 {already}명"
+                    + (f" / 수동행 임시ID 제외 {skipped_manual}명" if skipped_manual else ""))
+
+        if preview:
+            names = ", ".join(_s(r.get('nickname')) or "(닉네임 없음)" for r in missing[:10])
+            more = f" 외 {len(missing) - 10}명" if len(missing) > 10 else ""
+            return (f"🔍 미리보기 (시트에는 쓰지 않았습니다)\n"
+                    f"- DB {len(db_rows)}명 중 시트에 없는 유저: {len(missing)}명\n"
+                    f"- 대상: {names}{more}\n\n실제로 넣으려면 /시트보충 을 입력하세요.")
+
+        rows_ah, rows_ku = [], []
+        for r in missing:
+            d = _load_details(r.get('details'))
+            uid = str(r.get('user_id')).strip()
+            retry = r.get('retry_count')
+            rows_ah.append([
+                _s(r.get('nickname')), _s(r.get('gender')), _s(r.get('region')), _s(r.get('birth_year')),
+                uid, _s(r.get('entry_date')), _s(r.get('black_reason')), retry if retry is not None else 1,
+            ])
+            rows_ku.append([
+                uid, _s(r.get('status')),
+                _s(d.get('age')), _s(d.get('marriage')), _s(d.get('military')), _s(d.get('inviter')),
+                _s(d.get('yadan')), _s(d.get('leave_reason')), _s(d.get('kick_reason')),
+                _s(r.get('prev_nick') or d.get('prev_nick')), _s(r.get('yadan_room') or d.get('yadan_room')),
+            ])
+
+        start = len(all_data) + 1
+        last_row = start + len(missing) - 1
+        written = 0
+        try:
+            if last_row > validation_sheet.row_count:
+                validation_sheet.add_rows(last_row - validation_sheet.row_count + 100)
+            for i in range(0, len(missing), 200):
+                s_row = start + i
+                e_row = s_row + len(rows_ah[i:i + 200]) - 1
+                _sheet_update(validation_sheet, f'K{s_row}:U{e_row}', rows_ku[i:i + 200], extra_rows=300)
+                _sheet_update(validation_sheet, f'A{s_row}:H{e_row}', rows_ah[i:i + 200], extra_rows=300)
+                written += e_row - s_row + 1
+        except Exception as e:
+            return (f"⚠️ 시트 쓰기 중 오류: {str(e)[:200]}\n"
+                    f"- 지금까지 {written}/{len(missing)}명 추가됨. 다시 /시트보충 을 입력하면 남은 유저만 이어서 넣습니다.")
+
+    return (f"✅ DB → 시트 보충 완료\n"
+            f"- DB {len(db_rows)}명 / 시트에 이미 있음 {already}명 / 이번에 추가 {written}명 ({start}~{last_row}행)"
+            + (f"\n- 수동행 임시ID 제외 {skipped_manual}명" if skipped_manual else ""))
+
+
 def _sheet_append_validation_row(nickname, gender, region, birth_year, user_id, entry_date, status, details_list):
     """검증 시트에 한 줄 백업(실패해도 무시). 열 배치는 1번 양식 제출 때와 같다."""
     try:
         with sheet_sync_lock():
             if validation_sheet:
                 idx = len(validation_sheet.get_all_values()) + 1
-                validation_sheet.update(range_name=f'A{idx}:H{idx}', values=[[nickname, gender, region, birth_year, user_id, entry_date, "", 1]])
+                _sheet_update(validation_sheet, f'A{idx}:H{idx}', [[nickname, gender, region, birth_year, user_id, entry_date, "", 1]])
                 validation_sheet.update(range_name=f'K{idx}:L{idx}', values=[[user_id, status]])
                 validation_sheet.update(range_name=f'M{idx}:S{idx}', values=[details_list])
     except Exception as e:
@@ -2849,6 +2947,22 @@ def handle_message(event):
                     line_bot_api.reply_message_with_http_info(ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=safe_reply_text)]))
                 return
 
+        # ✨ [추가됨] (히든) /시트보충 [미리보기] — DB에는 있는데 '검증' 시트에 없는 유저를 시트 맨 아래에 추가.
+        #   슈퍼유저(SUPER_USER_IDS)의 1:1 대화에서만 동작하고, 그 외에는 아무 반응도 하지 않습니다.
+        elif command_body.replace(" ", "").startswith("시트보충"):
+            if not is_super_dm(event):
+                return
+            _preview = ("미리보기" in command_body) or ("확인" in command_body)
+            try:
+                reply_text = push_db_missing_to_sheet(preview=_preview)
+            except Exception as e:
+                reply_text = f"❌ 시트 보충 중 오류 발생: {e}"
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message_with_http_info(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=reply_text[:4900])])
+                )
+            return
+
         # ✨ [추가됨] /음성학습 — 성별 분류기 재학습을 학습 서버에 요청 (/음성학습 상태 · /음성학습 취소)
         elif command_body.startswith("음성학습"):
             reply_text = handle_training_job_command(event, "train", command_body[len("음성학습"):].strip())
@@ -3452,7 +3566,7 @@ def handle_message(event):
                     else:
                         found_row_index = len(all_data) + 1
                         row_to_insert_basic = [nickname_to_save, gender, region, birth_year, user_id, current_date, "", 1]
-                        validation_sheet.update(range_name=f'A{found_row_index}:H{found_row_index}', values=[row_to_insert_basic])
+                        _sheet_update(validation_sheet, f'A{found_row_index}:H{found_row_index}', [row_to_insert_basic])
                         validation_sheet.update(range_name=f'K{found_row_index}:L{found_row_index}', values=[[user_id, target_status]])
                         validation_sheet.update(range_name=f'M{found_row_index}:S{found_row_index}', values=[details_list])
                         validation_sheet.update(range_name=f'T{found_row_index}:U{found_row_index}', values=[[prev_nick, yadan_room]])
