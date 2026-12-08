@@ -1571,7 +1571,7 @@ def build_voice_instruction(nickname, gender=None):
 
 
 NICKCHANGE_GUIDE_TEXT = (
-    "닉네임은 두글자에서 세글자로 해주세요\n"
+    "위 안내드린 닉네임으로 복사해서 변경해주세요.\n"
     "프로필은 얼굴사진 아니여도 됩니다 무조건 프로필 설정 해주세요\n"
     "완료되시면 \"완료\"라고 입력해 주세요"
 )
