@@ -3027,7 +3027,11 @@ def review_signup_form(user_id, values, yadan_room=""):
             learned = f"지역 {name}은 지도에서 새로 확인해 추가함" if added else ""
     by = {i["field"]: i for i in issues}
 
-    for item in ask_form_ai(values) if (tries == 0 or any(not i["suggest"] for i in issues)) else []:
+    # AI는 10초 넘게 걸리므로, 적긴 했는데 규칙으로 고칠 답을 못 찾은 항목이 있을 때만 부른다.
+    # (제대로 쓴 양식, 빈칸만 있는 양식, '중구'처럼 여러 곳이라 되물어야 하는 지역은 바로 답한다)
+    need_ai = any(i["field"] in ("닉네임", "지역", "초대자", "동반유무") and not i["suggest"] and not i.get("options")
+                  and str(values.get(i["field"]) or "").strip() for i in issues)
+    for item in ask_form_ai(values) if need_ai else []:
         f, cur = item["field"], by.get(item["field"])
         good = _valid_form_suggestion(f, item.get("suggestion"))
         if cur:
