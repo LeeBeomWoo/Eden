@@ -4963,40 +4963,5 @@ def archive_voice_timing_logs_if_needed():
             print(f"⚠️ 되돌리기도 실패(아래 로그 값은 로그에서만 복구 가능): {e2} / {claimed}")
 
 
-# ===== [임시] 환경변수 확인 페이지 — 다 봤으면 이 블록이 없는 원래 index.py로 다시 올리세요 =====
-#   비밀번호 원문은 코드에 없고(해시만 있음), 아래 시각이 지나면 저절로 닫힙니다.
-_ENVVIEW_HASH = "c738a3a860e7b5c161a54eb6e44118675b8c3ea059d66b1dbd44fa286b7b559e"
-_ENVVIEW_UNTIL = datetime.datetime(2026, 12, 17, 11, 0, tzinfo=datetime.timezone.utc)   # 12/17 20:00 KST
-_ENVVIEW_KEYS = ("LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET", "SUPABASE_URL", "SUPABASE_KEY",
-                 "GOOGLE_SERVICE_ACCOUNT_JSON", "SUPER_USER_IDS", "VOICE_SERVICE_API_KEY",
-                 "VOICE_SERVICE_URLS", "VOICE_SERVICE_URL")
-_ENVVIEW_HTML = """<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>확인</title><style>body{font:16px sans-serif;margin:16px}input,textarea,button{font-size:16px;padding:10px;box-sizing:border-box}
-input,textarea{width:100%}textarea{height:70px}button{margin:6px 0 18px}</style>
-<form id="f"><input id="p" type="password" placeholder="비밀번호" autocomplete="off"><button>보기</button></form><div id="o"></div>
-<script>f.onsubmit=async e=>{e.preventDefault();o.textContent="불러오는 중";
-const r=await fetch(location.pathname,{headers:{"X-View-Key":p.value.trim()},cache:"no-store"});
-if(!r.ok){o.textContent="비밀번호가 다르거나 사용 시간이 지났어요";return}
-const d=await r.json();o.textContent="";for(const k in d){const b=document.createElement("b"),t=document.createElement("textarea"),c=document.createElement("button");
-b.textContent=k;t.value=d[k]||"(없음)";t.readOnly=true;c.textContent="복사";c.onclick=()=>{t.select();navigator.clipboard.writeText(d[k]);c.textContent="복사됨"};o.append(b,t,c)}}</script></html>"""
-
-
-@app.route("/api", methods=["GET"])
-def _envview():
-    import hashlib
-    import hmac
-    if datetime.datetime.now(datetime.timezone.utc) > _ENVVIEW_UNTIL:
-        abort(404)
-    given = request.headers.get("X-View-Key")
-    if given is None:
-        body, kind = _ENVVIEW_HTML, "text/html; charset=utf-8"
-    elif hmac.compare_digest(hashlib.sha256(given.encode("utf-8")).hexdigest(), _ENVVIEW_HASH):
-        body, kind = json.dumps({k: os.environ.get(k, "") for k in _ENVVIEW_KEYS}), "application/json"
-    else:
-        abort(403)
-    return body, 200, {"Content-Type": kind, "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
-                       "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY"}
-
-
 if __name__ == "__main__":
     app.run(port=5000)
