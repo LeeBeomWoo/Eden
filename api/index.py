@@ -4102,6 +4102,13 @@ def handle_member_left(event):
 # ==========================================
 # 블랙리스트 유사도가 이 값 이상이면 "동일인 의심"으로 강조 표시한다.
 VOICE_MATCH_ALERT_THRESHOLD = 0.90
+# 집 서버 정밀 분석에서 이 값 이상이면 '직접 들어보고 비교' 권장 (오라클 백업 결과는 점수 성격이 달라 적용하지 않음)
+VOICE_MATCH_WATCH_THRESHOLD = 0.80
+
+
+def _match_is_watch(m):
+    s = (m or {}).get("similarity") or 0
+    return (m or {}).get("method") == "precise" and VOICE_MATCH_WATCH_THRESHOLD <= s < VOICE_MATCH_ALERT_THRESHOLD
 
 
 def _match_is_member(m):
@@ -4156,7 +4163,7 @@ def format_voice_match_lines(matches, limit=VOICE_MATCH_DISPLAY_LIMIT, claimed_n
         # RPC가 gender/status를 NULL로 돌려주는 경우가 있어 값이 있을 때만 표시한다 ("None" 방지)
         match_gender = m.get("gender")
         match_status = m.get("status")
-        mark = "⚠️ " if similarity >= VOICE_MATCH_ALERT_THRESHOLD * 100 else "└ "
+        mark = "⚠️ " if similarity >= VOICE_MATCH_ALERT_THRESHOLD * 100 else "🟡 " if _match_is_watch(m) else "└ "
         same_name_note = ""
         if claimed_nickname and str(nickname).strip() == str(claimed_nickname).strip():
             same_name_note = " ← 신청 닉네임과 동일 (동일인 의심)"
@@ -4312,6 +4319,8 @@ def build_voice_check_report_lines(*, claimed_gender, voice_result, claimed_nick
             header = "- ⚠️⚠️ 블랙리스트 음성과 매우 유사한 대조 결과 (동일인 의심):"
         elif strong:
             header = "- ⚠️ 기존 신입 음성과 매우 유사 (재입장 의심 — 닉네임/계정 변경 가능성):"
+        elif any(_match_is_watch(m) for m in matches):
+            header = "- 🟡 비슷한 기존 음성 있음 (확실하진 않음 — 직접 들어보고 비교 권장):"
         else:
             header = "- 기존 음성 대조 결과 (임계치 미만 — 참고용):"
         lines.append(header)
