@@ -39,6 +39,8 @@ import requests
 _URLS_ENV = os.environ.get("VOICE_SERVICE_URLS", os.environ.get("VOICE_SERVICE_URL", ""))
 VOICE_SERVICE_URLS = [url.strip().rstrip("/") for url in _URLS_ENV.split(",") if url.strip()]
 VOICE_SERVICE_API_KEY = os.environ.get("VOICE_SERVICE_API_KEY", "")
+# ✨ [추가됨] 1이면 방별로 나누지 않고 항상 목록의 첫 서버(집)를 쓰고, 안 될 때만 다음 서버(오라클)로 넘어갑니다.
+VOICE_SERVICE_FAILOVER = os.environ.get("VOICE_SERVICE_FAILOVER", "0") == "1"
 
 # 동기 분석(/analyze)용 읽기 타임아웃. 서버가 분석 슬롯을 기다리는 시간까지 포함해 넉넉히 잡습니다.
 VOICE_SERVICE_TIMEOUT = 120
@@ -62,6 +64,8 @@ def get_cloud_run_url(identifier: str) -> str:
     다시 시작해도 같은 identifier는 같은 서버로 갑니다."""
     if not VOICE_SERVICE_URLS:
         return ""
+    if VOICE_SERVICE_FAILOVER:
+        return VOICE_SERVICE_URLS[0]
     idx = zlib.crc32(str(identifier).encode("utf-8")) % len(VOICE_SERVICE_URLS)
     return VOICE_SERVICE_URLS[idx]
 
@@ -182,6 +186,9 @@ def submit_voice_analysis_job(supabase, configuration, *, message_id, user_id, n
             mark_voice_analysis_state(supabase, user_id, "에러", error=f"분석 서버 접수 실패: {e}")
             return
 
+        if VOICE_SERVICE_FAILOVER and (resp.status_code == 429 or resp.status_code >= 500) and url != candidates[-1]:
+            print(f"⚠️ 음성분석 서버가 접수를 거절({resp.status_code}), 다음 서버 시도: {url}")
+            continue
         if not resp.ok:
             mark_voice_analysis_state(
                 supabase, user_id, "에러",
@@ -203,12 +210,24 @@ def analyze_audio_via_cloud_run(raw_audio_bytes: bytes, room_id: str = "") -> di
     if not target_url:
         raise RuntimeError("VOICE_SERVICE_URLS 환경변수가 설정되지 않았습니다.")
 
-    resp = requests.post(
-        f"{target_url}/analyze",
-        files={"audio": ("audio", raw_audio_bytes)},
-        headers={"X-API-Key": VOICE_SERVICE_API_KEY} if VOICE_SERVICE_API_KEY else {},
-        timeout=(5.0, VOICE_SERVICE_TIMEOUT),
-    )
+    candidates = [target_url]
+    if VOICE_SERVICE_FAILOVER:
+        candidates += [u for u in VOICE_SERVICE_URLS if u != target_url]
+    for target_url in candidates:
+        last = target_url == candidates[-1]
+        try:
+            resp = requests.post(
+                f"{target_url}/analyze",
+                files={"audio": ("audio", raw_audio_bytes)},
+                headers={"X-API-Key": VOICE_SERVICE_API_KEY} if VOICE_SERVICE_API_KEY else {},
+                timeout=(5.0, VOICE_SERVICE_TIMEOUT),
+            )
+        except requests.exceptions.RequestException:
+            if last:
+                raise
+            continue
+        if last or not (resp.status_code == 429 or resp.status_code >= 500):
+            break
     if not resp.ok:
         body_snippet = (resp.text or "")[:500]
         hint = " (서버가 다른 분석을 처리 중입니다. 잠시 후 다시 시도하세요)" if resp.status_code == 429 else ""
@@ -335,7 +354,12 @@ def process_admin_blacklist_voice_upload(
         result["gender_note"] = analysis.get("gender_note")
 
         # 등록 전에 기존 블랙리스트와 먼저 대조 (같은 인물 중복 등록 여부 확인용)
-        if embedding:
+        # 집 서버(정밀)는 대조까지 끝낸 결과를 함께 돌려준다. 오라클 백업이면 기존 방식으로 대조한다.
+        for key in ("tamper_level", "tamper_notes", "speech_sec", "low_quality", "degraded"):
+            result[key] = analysis.get(key)
+        if analysis.get("matches") is not None and not analysis.get("match_error"):
+            result["matches"] = analysis["matches"]
+        elif embedding:
             result["matches"] = match_blacklist_voices(supabase, embedding)
 
         blacklist_user_id = insert_blacklist_validation(
