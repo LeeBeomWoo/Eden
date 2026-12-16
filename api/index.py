@@ -7,6 +7,8 @@ import json
 import gspread
 import datetime
 import threading
+import queue
+import zlib
 import requests
 from contextlib import contextmanager
 from oauth2client.service_account import ServiceAccountCredentials
@@ -37,6 +39,82 @@ from linebot.v3.webhooks import (
 from voice_analysis import submit_voice_analysis_job, process_admin_blacklist_voice_upload
 
 app = Flask(__name__)
+
+# ✨ [추가됨] 집 서버 우선 처리 (집 서버가 꺼져 있으면 Vercel이 직접 처리)
+#   - Vercel에만  HOME_BOT_URL=https://.../authbot  을 넣는다 → 웹훅을 집 서버로 넘긴다.
+#   - 집 서버에만 HOME_ASYNC=1 을 넣는다 → 웹훅에 즉시 200을 돌려주고 뒤에서 처리한다.
+HOME_BOT_URL = os.environ.get("HOME_BOT_URL", "").strip().rstrip("/")
+HOME_ASYNC = os.environ.get("HOME_ASYNC", "0") == "1"
+_home_health = {"ok": False, "until": 0.0}
+_home_queues = []
+_home_seen = {}
+_home_lock = threading.Lock()
+
+
+def forward_to_home(body, signature):
+    """집 서버가 이벤트를 접수했으면 True. False면 이 서버(Vercel)가 직접 처리해야 한다."""
+    if not HOME_BOT_URL or request.headers.get("X-Authbot-Forwarded"):
+        return False
+    now = time.time()
+    if now >= _home_health["until"]:
+        try:
+            ok = requests.get(f"{HOME_BOT_URL}/healthz", timeout=(2, 2)).status_code == 200
+        except Exception:
+            ok = False
+        # 꺼져 있을 때 매번 기다리지 않도록 실패는 30초, 성공은 5초만 기억한다
+        _home_health.update(ok=ok, until=now + (5 if ok else 30))
+    if not _home_health["ok"]:
+        return False
+    try:
+        r = requests.post(f"{HOME_BOT_URL}/api", data=body.encode("utf-8"), timeout=(2, 6), headers={
+            "Content-Type": "application/json", "X-Line-Signature": signature or "", "X-Authbot-Forwarded": "1"})
+        if r.status_code == 200:
+            return True
+        print(f"⚠️ 집 서버가 접수를 거절({r.status_code}) -> 직접 처리")
+    except requests.exceptions.ReadTimeout:
+        # 집 서버가 이미 받았을 수 있다. 여기서 또 처리하면 답장이 두 번 나가므로 맡긴다.
+        print("⚠️ 집 서버 응답 지연(접수된 것으로 간주)")
+        return True
+    except Exception as e:
+        print(f"⚠️ 집 서버 전달 실패 -> 직접 처리: {e}")
+    _home_health.update(ok=False, until=time.time() + 30)
+    return False
+
+
+def _home_worker(q):
+    while True:
+        body, signature = q.get()
+        try:
+            handler.handle(body, signature)
+        except Exception as e:
+            print(f"⚠️ 이벤트 처리 중 예외(무시하고 계속): {type(e).__name__}: {e}", flush=True)
+
+
+def enqueue_home(body, signature):
+    """같은 채팅방의 이벤트는 순서대로, 서로 다른 방은 동시에 처리한다."""
+    events = json.loads(body).get("events") or []
+    if not events:
+        return
+    with _home_lock:
+        if not _home_queues:
+            for _ in range(8):
+                q = queue.Queue()
+                threading.Thread(target=_home_worker, args=(q,), daemon=True).start()
+                _home_queues.append(q)
+        key = ",".join(str(e.get("webhookEventId") or "") for e in events)
+        if key.strip(",") and key in _home_seen:
+            return   # LINE 재전송 등으로 같은 이벤트가 또 온 경우
+        _home_seen[key] = True
+        while len(_home_seen) > 2000:
+            _home_seen.pop(next(iter(_home_seen)))
+        src = events[0].get("source") or {}
+        room = src.get("groupId") or src.get("roomId") or src.get("userId") or ""
+        _home_queues[zlib.crc32(room.encode()) % len(_home_queues)].put((body, signature))
+
+
+@app.route("/healthz")
+def home_healthz():
+    return ("ok", 200) if supabase else ("db not configured", 503)
 
 
 # 인증자방(관리자 그룹방) ID — 코드에 고정하지 않고 구글시트 '방관리' 탭에서 읽어옵니다.
@@ -243,6 +321,22 @@ if supabase_url and supabase_key:
 else:
     supabase = None
     print("⚠️ Supabase 환경변수가 설정되지 않아 메모리 폴백으로 작동합니다.")
+
+
+
+class _ThreadLocalSupabase:
+    """집 서버는 여러 방을 동시에 처리하므로 스레드마다 DB 연결을 따로 쓴다 (공유하면 간헐적 통신 오류)"""
+    def __init__(self):
+        self._t = threading.local()
+
+    def __getattr__(self, name):
+        if not hasattr(self._t, "c"):
+            self._t.c = create_client(supabase_url, supabase_key)
+        return getattr(self._t.c, name)
+
+
+if supabase and HOME_ASYNC:
+    supabase = _ThreadLocalSupabase()
 
 # 메모리 폴백(Fallback) 변수
 notified_users = {}
@@ -1220,7 +1314,7 @@ def start_voice_auth(user_id, require_status='입장대기'):
         return False, None
 
     user_nickname = u_data.get('nickname', '신입')
-    reply_text = build_voice_instruction(user_nickname, u_data.get('gender'))
+    reply_text = build_voice_instruction(user_nickname, u_data.get('gender'), user_id)
 
     try:
         supabase.table('user_validations').update({"status": "음성대기"}).eq('user_id', user_id).execute()
@@ -1534,7 +1628,24 @@ def _is_none_word(v):
     return t in ("", "없음", "없다", "없어요", "없습니다", "무", "x", "no", "none", "해당없음")
 
 
-def pick_extra_recording_ment(gender):
+def _choose_unused_ment(pool, user_id):
+    """이 사람에게 이미 보냈던 멘트를 빼고 하나 고른다. 전부 써 봤으면 직전 것만 빼고 처음부터 다시 돈다.
+    보낸 기록은 user_sessions에 'ment:유저ID'라는 별도 키로 저장해 다른 세션 데이터와 섞이지 않는다."""
+    if not user_id:
+        return random.choice(pool)
+    key = f"ment:{user_id}"
+    data = get_user_session(key)
+    used = [m for m in ((data or {}).get("used") or []) if m in pool] if isinstance(data, dict) else []
+    fresh = [m for m in pool if m not in used]
+    if not fresh:
+        used = used[-1:]
+        fresh = [m for m in pool if m not in used] or pool   # 등록된 멘트가 1개뿐이면 같은 것밖에 없다
+    choice = random.choice(fresh)
+    set_user_session(key, {"used": [m for m in used if m != choice] + [choice]})
+    return choice
+
+
+def pick_extra_recording_ment(gender, user_id=None):
     """✨ [추가됨] DB(recording_ments, '녹음' 시트에서 동기화)에 등록해 둔 성별별 추가 멘트 중 하나를 무작위로 골라 돌려준다.
     성별을 모르거나 등록된 멘트가 없으면 None."""
     g = str(gender or "").strip().lower()
@@ -1550,16 +1661,17 @@ def pick_extra_recording_ment(gender):
     except Exception as e:
         print(f"추가 녹음 멘트 조회 실패(기본 멘트만 발송): {e}")
         return None
-    return random.choice(pool) if pool else None
+    pool = list(dict.fromkeys(pool))   # 같은 문구가 두 번 등록돼 있어도 하나로 본다
+    return _choose_unused_ment(pool, user_id) if pool else None
 
 
-def build_voice_instruction(nickname, gender=None):
+def build_voice_instruction(nickname, gender=None, user_id=None):
     kst = datetime.timezone(datetime.timedelta(hours=9))
     today = datetime.datetime.now(kst)
     sentence = f"안녕하세요 오늘은 {today.month}월 {today.day}일 {nickname} 입니다"
     # ✨ [변경됨] DB에 등록해 둔 성별별 추가 멘트를 따옴표 안 녹음 문장 끝에 이어 붙인다.
     #   (DB 멘트 안의 줄바꿈/연속 공백은 한 칸 공백으로 정리)
-    extra = pick_extra_recording_ment(gender)
+    extra = pick_extra_recording_ment(gender, user_id)
     if extra:
         sentence += "." + " ".join(extra.split())
     return (
@@ -2442,6 +2554,15 @@ def finalize_after_rules_confirm(source_id, user_id, reply_token):
 def callback():
     signature = request.headers.get('X-Line-Signature')
     body = request.get_data(as_text=True)
+
+    # ✨ [추가됨] 집 서버가 켜져 있으면 그쪽에 맡기고 끝낸다.
+    if forward_to_home(body, signature):
+        return 'OK'
+    if HOME_ASYNC:
+        if not handler.parser.signature_validator.validate(body, signature or ""):
+            abort(400)
+        enqueue_home(body, signature)
+        return 'OK'
 
     # ✨ [추가됨] 같은 코드가 올라간 다른 클라우드런 인스턴스가 이 방을 담당하고 있으면
     # 원본 요청을 그대로 그쪽으로 넘기고, 여기서는 처리하지 않는다.
@@ -3615,18 +3736,18 @@ def handle_message(event):
                     f"✏️ 닉네임이 [{old_form_nickname}] → [{nickname}](으)로 수정되었습니다.\n"
                     "닉네임이 바뀌어 음성 녹음부터 다시 진행합니다.\n"
                     "(앞서 보내신 음성은 사용되지 않아요)\n\n"
-                    + build_voice_instruction(nickname, gender)
+                    + build_voice_instruction(nickname, gender, user_id)
                 )
             elif is_edit_resubmission and target_status == "음성대기" and _existing_status != "음성대기":
                 # ✨ [추가됨] 수정 재제출인데 기존 상태가 입장대기/완료 등이라 '음성대기'로 바뀐 경우:
                 #   상태만 바뀌고 안내가 없으면 신입이 멈추므로 음성 멘트를 함께 보낸다.
-                reply_text = f"✏️ [{nickname}]님, 수정하신 내용이 반영되었습니다.\n\n" + build_voice_instruction(nickname, gender)
+                reply_text = f"✏️ [{nickname}]님, 수정하신 내용이 반영되었습니다.\n\n" + build_voice_instruction(nickname, gender, user_id)
             elif is_edit_resubmission:
                 # 이미 1번 양식을 제출한 상태에서 내용만 고쳐서 재제출한 경우: DB만 갱신하고 음성 안내는 다시 보내지 않음
                 reply_text = f"✏️ [{nickname}]님, 수정하신 내용이 반영되었습니다."
             else:
                 # ✨ [변경됨] 양식 접수 직후 바로 "오늘 날짜 + 닉네임" 음성 녹음 안내
-                reply_text = build_voice_instruction(nickname, gender)
+                reply_text = build_voice_instruction(nickname, gender, user_id)
             # 관리자방 리포트와 같은 기준(블랙수준별 색)의 동그라미만 신입방 응답 맨 앞에 붙인다.
             # 일치 내역/블랙사유 같은 상세 내용은 신입에게 노출하지 않는다.
             if color_emoji:
@@ -4065,6 +4186,8 @@ def _format_gender_signals(voice_result):
         parts.append(f"성도길이 {sig['vtl_cm']}cm")
     if sig.get("embedding_female_pct") is not None:
         parts.append(f"임베딩 여성확률 {sig['embedding_female_pct']}%")
+    if sig.get("deep_female_pct") is not None:
+        parts.append(f"정밀모델 여성확률 {sig['deep_female_pct']}%")
     return f" ({' / '.join(parts)})" if parts else ""
 
 
@@ -4128,6 +4251,21 @@ def _format_gender_signals(voice_result):
 
 #     return lines
 
+def format_voice_tamper_lines(voice_result):
+    """집 서버 정밀 분석의 변조 탐지/분석 품질 안내 (오라클 백업 결과에는 이 값들이 없어 빈 리스트)"""
+    lines = []
+    level = voice_result.get("tamper_level")
+    if level:
+        notes = " + ".join(voice_result.get("tamper_notes") or [])
+        mark = "" if level == "낮음" else "⚠️ "
+        lines.append(f"- {mark}기계 변조 의심도: {level}{f' ({notes})' if notes else ''} — 참고용, 직접 들어보고 판단")
+    if voice_result.get("low_quality"):
+        lines.append(f"- ⚠️ 말한 시간이 {voice_result.get('speech_sec')}초로 짧아 분석 정확도가 낮습니다 (재녹음 권장)")
+    if voice_result.get("degraded"):
+        lines.append(f"- ℹ️ 이번 분석에서 빠진 항목: {', '.join(voice_result['degraded'])}")
+    return lines
+
+
 def build_voice_check_report_lines(*, claimed_gender, voice_result, claimed_nickname=None):
     """음성 자동분석 결과에서 '참고할 만한 내용'만 사람이 읽기 좋은 줄 리스트로 뽑아냅니다.
     (운영진방 알림, 'N번방 확인' 저장용 리포트에서 공통으로 사용)
@@ -4160,6 +4298,8 @@ def build_voice_check_report_lines(*, claimed_gender, voice_result, claimed_nick
         else:
             level = "낮음"
         lines.append(f"- 오토튠/피치보정 의심도: {autotune_prob:.1f}% ({level}) — 참고용 정황 지표, 확정 판정 아님")
+
+    lines.extend(format_voice_tamper_lines(voice_result))
 
     # ✨ 블랙리스트 대조 자체가 실패한 경우 (매칭이 없는 것과 다름)
     if voice_result.get("match_error"):
@@ -4584,6 +4724,7 @@ def handle_admin_blacklist_voice_upload(event, admin_user_id):
             _est = result.get("estimated_gender")
             if gender in ("남", "여") and _est in ("남", "여") and gender != _est:
                 lines.append(f"- ⚠️ 입력한 성별({gender})과 음성 추정 성별({_est})이 다릅니다 — 톤 조작 가능성")
+        lines.extend(format_voice_tamper_lines(result))
 
         matches = result.get("matches") or []
         if matches:
