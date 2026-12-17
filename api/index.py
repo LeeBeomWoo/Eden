@@ -3078,7 +3078,7 @@ def review_signup_form(user_id, values, yadan_room=""):
         if cur:
             if not cur["suggest"] and good and str(values.get(f) or "").strip():
                 cur["suggest"] = good
-                cur["why"] += " — 혹시 이 뜻인가요?"
+                cur["guess"] = True      # 규칙이 아니라 AI가 추측한 값 → 신입에게 맞는지 물어본다
         elif (tries == 0 and f in ("초대자", "동반유무") and not _is_none_word(values.get(f))
               and item.get("problem") in ("엉뚱한칸", "의미없음")):
             # 규칙은 통과했지만 AI가 이상하다고 본 것은 처음 한 번만 되묻는다
@@ -3102,7 +3102,12 @@ def build_form_feedback(values, issues):
     for i in issues:
         old = str(values.get(i["field"]) or "").strip()
         head = f"· {i['field']}: " + (f"\"{old[:30]}\" " if old else "")
-        lines.append(f"{head}→ {i['suggest']}\n   ({i['why']})" if i["suggest"] else f"{head}→ {i['why']}")
+        if i.get("guess"):
+            lines.append(f"{head}→ {i['why']}\n   혹시 \"{i['suggest']}\" 맞나요? 아니면 고쳐서 적어주세요")
+        elif i["suggest"]:
+            lines.append(f"{head}→ {i['suggest']}\n   ({i['why']})")
+        else:
+            lines.append(f"{head}→ {i['why']}")
         fixed[i["field"]] = i["suggest"] or ""
     blanks = [i["field"] for i in issues if not i["suggest"]]
     guide = (f"아래 양식을 복사해서 비어 있는 칸({', '.join(blanks)})을 채운 뒤 다시 보내주세요 👇" if blanks
