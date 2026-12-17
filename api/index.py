@@ -7,6 +7,7 @@ import json
 import gspread
 import datetime
 import threading
+import traceback
 import queue
 import zlib
 import requests
@@ -58,27 +59,44 @@ def forward_to_home(body, signature):
     now = time.time()
     if now >= _home_health["until"]:
         try:
-            ok = requests.get(f"{HOME_BOT_URL}/healthz", timeout=(2, 2)).status_code == 200
+            ok = requests.get(f"{HOME_BOT_URL}/healthz", timeout=(1.5, 1.5)).status_code == 200
         except Exception:
             ok = False
         # 꺼져 있을 때 매번 기다리지 않도록 실패는 30초, 성공은 5초만 기억한다
         _home_health.update(ok=ok, until=now + (5 if ok else 30))
     if not _home_health["ok"]:
         return False
-    try:
-        r = requests.post(f"{HOME_BOT_URL}/api", data=body.encode("utf-8"), timeout=(2, 6), headers={
-            "Content-Type": "application/json", "X-Line-Signature": signature or "", "X-Authbot-Forwarded": "1"})
-        if r.status_code == 200:
-            return True
-        print(f"⚠️ 집 서버가 접수를 거절({r.status_code}) -> 직접 처리")
-    except requests.exceptions.ReadTimeout:
-        # 집 서버가 이미 받았을 수 있다. 여기서 또 처리하면 답장이 두 번 나가므로 맡긴다.
-        print("⚠️ 집 서버 응답 지연(접수된 것으로 간주)")
-        return True
-    except Exception as e:
-        print(f"⚠️ 집 서버 전달 실패 -> 직접 처리: {e}")
+    # 응답이 늦거나 끊기면 한 번 더 보낸다. 집 서버가 webhookEventId로 중복을 걸러서 두 번 처리되지 않는다.
+    maybe_received = False
+    for attempt in (1, 2):
+        try:
+            r = requests.post(f"{HOME_BOT_URL}/api", data=body.encode("utf-8"), timeout=(1.5, 2.5), headers={
+                "Content-Type": "application/json", "X-Line-Signature": signature or "", "X-Authbot-Forwarded": "1"})
+            if r.status_code == 200:
+                return True
+            print(f"⚠️ 집 서버가 접수를 거절({r.status_code}) {attempt}/2", flush=True)
+        except requests.exceptions.ReadTimeout:
+            maybe_received = True
+            print(f"⚠️ 집 서버 응답 지연 {attempt}/2", flush=True)
+        except Exception as e:
+            print(f"⚠️ 집 서버 전달 실패 {attempt}/2: {type(e).__name__}", flush=True)
     _home_health.update(ok=False, until=time.time() + 30)
-    return False
+    # 이미 받았을 수 있으면 여기서 또 처리하지 않는다(답장이 두 번 나가는 것을 막음).
+    print("→ 집 서버가 받은 것으로 간주" if maybe_received else "→ Vercel이 직접 처리", flush=True)
+    return maybe_received
+
+
+def _log_event(e):
+    """받은 이벤트를 한 줄로 남긴다 (대화 내용은 남기지 않고 종류와 글자 수, ID 끝 6자리만)."""
+    src, msg = e.get("source") or {}, e.get("message") or {}
+    room = src.get("groupId") or src.get("roomId") or "1:1"
+    text = str(msg.get("text") or "")
+    kind = msg.get("type") or ""
+    if text:
+        kind += f"({len(text)}자{', 양식' if looks_like_signup_form(text) else ', 명령' if text.startswith('/') else ''})"
+    who = src.get("userId") or ",".join(str(m.get("userId") or "?")[-6:] for k in ("joined", "left")
+                                        for m in (e.get(k) or {}).get("members") or [])
+    print(f"📩 {e.get('type')} {kind} 방 …{room[-6:]} 유저 …{who[-27:] if ',' in who else who[-6:]}", flush=True)
 
 
 def _home_worker(q):
@@ -88,6 +106,7 @@ def _home_worker(q):
             handler.handle(body, signature)
         except Exception as e:
             print(f"⚠️ 이벤트 처리 중 예외(무시하고 계속): {type(e).__name__}: {e}", flush=True)
+            traceback.print_exc()
 
 
 def enqueue_home(body, signature):
@@ -104,6 +123,11 @@ def enqueue_home(body, signature):
         key = ",".join(str(e.get("webhookEventId") or "") for e in events)
         if key.strip(",") and key in _home_seen:
             return   # LINE 재전송 등으로 같은 이벤트가 또 온 경우
+        for e in events:
+            try:
+                _log_event(e)
+            except Exception:
+                pass
         _home_seen[key] = True
         while len(_home_seen) > 2000:
             _home_seen.pop(next(iter(_home_seen)))
@@ -905,6 +929,23 @@ def begin_or_refresh_start_session(room_id, user_id):
 
 def clear_start_session(room_id):
     del_room_state(_start_key(room_id))
+
+
+def looks_like_signup_form(text):
+    return all(k in str(text or "") for k in ("닉네임", "년생", "성별", "지역"))
+
+
+def passes_form_gate(source_id, user_id):
+    """양식 제출용 검사. 봇이 '고쳐서 다시 보내달라'고 안내한 사람의 양식은, 그 사이 방의 추적 대상이
+    다른 사람으로 바뀌었어도 받는다(안내대로 다시 냈는데 무시되는 것을 막는다)."""
+    if passes_last_joined_gate(source_id, user_id):
+        return True
+    sess = get_user_session(f"form:{user_id}")
+    asked = isinstance(sess, dict) and time.time() - float(sess.get("at") or 0) < 3600
+    tracked = (get_room_state(source_id) or {}).get("user_id")
+    print(f"⚠️ 양식 제출자가 이 방의 추적 대상과 다름: 제출 …{str(user_id)[-6:]} / 추적 …{str(tracked)[-6:]} "
+          f"→ {'다시 내달라고 안내한 사람이라 접수' if asked else '무시'}", flush=True)
+    return asked
 
 
 def passes_last_joined_gate(source_id, user_id):
@@ -3111,7 +3152,9 @@ def handle_message(event):
     if not (user_message == "." or user_message.startswith("/")):
         # ✨ 미등록 그룹은 일반 채팅마다 DB를 조회하지 않도록 여기서는 검사하지 않고,
         #    양식 제출 / '완료' / 음성 메시지 처리 지점에서만 passes_last_joined_gate 로 검사합니다.
-        if uses_last_joined_rule(source_id) and not passes_last_joined_gate(source_id, user_id):
+        #    양식은 아래 양식 처리 지점에서 passes_form_gate 로 따로 검사합니다.
+        if (uses_last_joined_rule(source_id) and not looks_like_signup_form(user_message)
+                and not passes_last_joined_gate(source_id, user_id)):
             return
 
     # 📌 [친구추가 후 재시작] 프로필 조회 실패로 '친구추가+시작'을 안내받은 유저가
@@ -3740,8 +3783,8 @@ def handle_message(event):
 
     # 📌 [핵심 검증 1] 1번 양식(FLIRTY) 제출 처리 (마지막 입장 유저만 작동)
     # 1:1/미등록 그룹은 제출자 각자 진행, 시트에 등록된 방은 마지막 입장 유저만 작동
-    if not is_admin_room and all(k in user_message for k in ["닉네임", "년생", "성별", "지역"]):
-        if not passes_last_joined_gate(source_id, user_id):
+    if not is_admin_room and looks_like_signup_form(user_message):
+        if not passes_form_gate(source_id, user_id):
             return
 
         extracted_data = parse_signup_form(user_message)
