@@ -1429,6 +1429,111 @@ def _unique_entry_dates(entry_date):
     return dates
 
 
+def add_entry_date(existing, new_date):
+    """입장일 목록에 날짜를 더한다. 이미 있는 날짜는 다시 적지 않고, 예전에 중복으로 쌓인 것도 함께 정리한다."""
+    dates = _unique_entry_dates(existing)
+    if new_date and new_date not in dates:
+        dates.append(new_date)
+    return ",".join(dates)
+
+
+def is_new_entry(prev_status, prev_entry_date, new_date, is_edit):
+    """이번 양식 제출이 '새 입장'인지. 수정해서 다시 낸 것, 완료 전에 같은 날 다시 낸 것은 같은 입장으로 본다."""
+    if is_edit:
+        return False
+    return str(prev_status or "").strip() in COMPLETED_STATUSES or new_date not in _unique_entry_dates(prev_entry_date)
+
+
+def cleanup_entry_dates(preview=True):
+    """'/입장일정리': 예전에 중복으로 쌓인 입장일과 부풀려진 횟수를 시트(F·H열)와 DB에서 정리한다.
+    횟수 = 서로 다른 입장일 수와 (완료된 이전 입장 수 + 1) 중 큰 값. 첫 입장은 1."""
+    if not supabase or not validation_sheet:
+        return "⚠️ DB 또는 '검증' 시트에 연결되지 않았습니다."
+    db = {str(r.get("user_id")): r for r in
+          get_all_supabase_data("user_validations", "user_id, nickname, entry_date, retry_count, details")}
+
+    def fixed(entry_date, details):
+        cc = _load_details(details).get("completed_count")
+        dates = _unique_entry_dates(entry_date)
+        return ",".join(dates), max(len(dates), int(cc) + 1 if str(cc or "").isdigit() else 1, 1)
+
+    with sheet_sync_lock(timeout=60, wait_time=15):
+        updates, names = [], []
+        for i, row in enumerate(validation_sheet.get_all_values()[1:], 2):
+            uid = str(row[4]).strip() if len(row) > 4 else ""
+            old_d, old_n = (row[5].strip() if len(row) > 5 else ""), (str(row[7]).strip() if len(row) > 7 else "")
+            if not uid or not old_d:
+                continue
+            new_d, new_n = fixed(old_d, (db.get(uid) or {}).get("details"))
+            if new_d != old_d or (old_n.isdigit() and int(old_n) > new_n):
+                updates += [{"range": f"F{i}", "values": [[new_d]]}, {"range": f"H{i}", "values": [[new_n]]}]
+                names.append(f"{row[0]}: {len([x for x in old_d.split(',') if x.strip()])}개→{len(new_d.split(','))}개, 횟수 {old_n or '-'}→{new_n}")
+        db_fix = []
+        for uid, r in db.items():
+            new_d, new_n = fixed(r.get("entry_date"), r.get("details"))
+            if new_d and (new_d != str(r.get("entry_date") or "").strip() or int(r.get("retry_count") or 1) > new_n):
+                db_fix.append((uid, {"entry_date": new_d, "retry_count": new_n}))
+        head = f"- 시트 {len(names)}명 / DB {len(db_fix)}명"
+        if not names and not db_fix:
+            return "✅ 정리할 입장일이 없습니다."
+        sample = "\n".join(f"  · {n}" for n in names[:15]) + (f"\n  … 외 {len(names) - 15}명" if len(names) > 15 else "")
+        if preview:
+            return f"🔍 미리보기 (아직 바꾸지 않았습니다)\n{head}\n{sample}\n\n실제로 정리하려면 /입장일정리 실행"
+        for k in range(0, len(updates), 400):
+            validation_sheet.batch_update(updates[k:k + 400])
+    failed = sum(supabase_execute(lambda u=u, v=v: supabase.table("user_validations").update(v).eq("user_id", u).execute(),
+                                  label="입장일 정리") is None for u, v in db_fix)
+    return f"✅ 입장일 정리 완료\n{head}" + (f"\n⚠️ DB 저장 실패 {failed}명 (다시 실행해 주세요)" if failed else "")
+
+
+def restore_black_reasons(preview=True):
+    """'/블랙복구': 시트 G열에서 지워진 블랙사유를 DB(없으면 블랙리스트 음성 기록)에서 찾아 되살린다.
+    이미 적혀 있는 칸은 절대 바꾸지 않는다."""
+    if not supabase or not validation_sheet:
+        return "⚠️ DB 또는 '검증' 시트에 연결되지 않았습니다."
+    db = {str(r.get("user_id")): r for r in get_all_supabase_data("user_validations", "user_id, nickname, black_reason, status")}
+    try:
+        voices = get_all_supabase_data("voice_profiles", "user_id, source, black_reason")
+    except Exception:
+        voices = get_all_supabase_data("voice_profiles", "user_id, source")
+    voice_reason, voice_black = {}, set()
+    for v in voices:
+        uid = str(v.get("user_id") or "")
+        if uid and str(v.get("black_reason") or "").strip():
+            voice_reason.setdefault(uid, str(v["black_reason"]).strip())
+        if uid and v.get("source") and v.get("source") != "new_member":
+            voice_black.add(uid)
+
+    with sheet_sync_lock(timeout=60, wait_time=15):
+        sheet_fix, db_fix, lines, unknown = [], [], [], []
+        for i, row in enumerate(validation_sheet.get_all_values()[1:], 2):
+            uid = str(row[4]).strip() if len(row) > 4 else ""
+            cell = str(row[6]).strip() if len(row) > 6 else ""
+            if not uid or cell:
+                continue
+            rec = db.get(uid) or {}
+            in_db = str(rec.get("black_reason") or "").strip()
+            reason = in_db or voice_reason.get(uid, "")
+            if reason:
+                sheet_fix.append({"range": f"G{i}", "values": [[reason]]})
+                lines.append(f"  · {row[0]}: {reason[:40]}" + ("" if in_db else " (음성 기록에서 찾음)"))
+                if not in_db and rec:
+                    db_fix.append((uid, reason))
+            elif uid in voice_black or str(rec.get("status") or "").strip() == "블랙":
+                unknown.append(f"  · {row[0]} ({i}행)")
+        tail = ("\n\n⚠️ 블랙으로 보이는데 사유를 못 찾은 사람 (시트 버전 기록에서 확인 필요)\n" + "\n".join(unknown[:20])) if unknown else ""
+        if not sheet_fix:
+            return "ℹ️ DB에 남아 있는 사유 중 시트에서 빠진 것은 없습니다." + tail
+        body = "\n".join(lines[:40]) + (f"\n  … 외 {len(lines) - 40}명" if len(lines) > 40 else "")
+        if preview:
+            return f"🔍 되살릴 수 있는 블랙사유 {len(sheet_fix)}명 (아직 바꾸지 않았습니다)\n{body}{tail}\n\n실제로 되살리려면 /블랙복구 실행"
+        for k in range(0, len(sheet_fix), 400):
+            validation_sheet.batch_update(sheet_fix[k:k + 400])
+    failed = sum(supabase_execute(lambda u=u, r=r: supabase.table("user_validations").update({"black_reason": r}).eq("user_id", u).execute(),
+                                  label="블랙사유 복구") is None for u, r in db_fix)
+    return f"✅ 블랙사유 {len(sheet_fix)}명을 시트에 되살렸습니다.\n{body}{tail}" + (f"\n⚠️ DB 저장 실패 {failed}명" if failed else "")
+
+
 def _legacy_prior_attempts(entry_date, retry_count):
     """completed_count가 없는 예전 기록: 이번(최근) 시도를 뺀 이전 시도 수 (입장일 건수/재시도횟수 중 큰 값 - 1)."""
     try:
@@ -3506,8 +3611,12 @@ def handle_message(event):
                                     "region": get_cell(row, col_map["region"]),
                                     "birth_year": get_cell(row, col_map["birth_year"]),
                                     "entry_date": get_cell(row, col_map["entry_date"]),
-                                    "black_reason": get_cell(row, col_map["black_reason"]),
                                 }
+                                # ✨ 시트의 블랙사유가 비어 있으면 DB 값을 덮어쓰지 않는다(블랙 기록이 사라지는 것을 막음).
+                                #   블랙을 풀 때는 시트 칸에 '해제'라고 적고 /디비업데이트 하면 DB에서 지워진다.
+                                _black_cell = str(get_cell(row, col_map["black_reason"]) or "").strip()
+                                if _black_cell:
+                                    record["black_reason"] = "" if _black_cell == "해제" else _black_cell
 
                                 # ✨ [추가됨] 쓰던닉(T열) / 야방 방이름(U열): 헤더를 못 찾으면 필드를 아예 빼서 DB 값이 덮어써지지 않게 한다.
                                 if col_map.get("prev_nick") is not None:
@@ -3611,8 +3720,10 @@ def handle_message(event):
             return
 
         # ✨ [추가됨] /음성학습 — 성별 분류기 재학습을 학습 서버에 요청 (/음성학습 상태 · /음성학습 취소)
-        elif command_body.startswith(("지역목록", "지역추가", "지역삭제")):
-            reply_text = handle_region_command(command_body[2:].strip())
+        elif command_body.startswith(("지역목록", "지역추가", "지역삭제", "입장일정리", "블랙복구")):
+            reply_text = (restore_black_reasons(preview="실행" not in command_body) if command_body.startswith("블랙복구")
+                          else cleanup_entry_dates(preview="실행" not in command_body) if command_body.startswith("입장일정리")
+                          else handle_region_command(command_body[2:].strip()))
             if reply_text:
                 with ApiClient(configuration) as api_client:
                     line_bot_api = MessagingApi(api_client)
@@ -4073,6 +4184,7 @@ def handle_message(event):
         db_checked = not supabase          # DB를 쓰지 않는 환경이면 확인할 것이 없음
         db_existed = False
         prev_db_status = None
+        retry_cnt = 1
         sheet_checked = not validation_sheet
         sheet_existed = False
         prev_sheet_status = None
@@ -4089,20 +4201,21 @@ def handle_message(event):
                 user_res = supabase.table('user_validations').select(
                     'retry_count, status, entry_date, nickname, gender, region, birth_year, details'
                 ).eq('user_id', user_id).execute()
-                retry_cnt = 1
                 existing_entry_date = None
+                new_entry = True
                 db_checked = True
                 if user_res.data:
                     db_existed = True
                     prev_db_status = user_res.data[0].get('status')
-                    retry_cnt = user_res.data[0].get('retry_count', 1) + 1
                     existing_entry_date = user_res.data[0].get('entry_date')
+                    # ✨ 수정 재제출·같은 날 다시 낸 것은 새 입장이 아니므로 횟수를 올리지 않는다.
+                    new_entry = is_new_entry(prev_db_status, existing_entry_date, current_date, is_edit_resubmission)
+                    retry_cnt = int(user_res.data[0].get('retry_count') or 1) + (1 if new_entry else 0)
                     # ✨ 인증 진행 중 1번 양식을 '수정 재제출'한 경우, 이미 진행된 단계(음성대기/닉변대기 등)를
                     # '음성대기'로 되돌리지 않고 유지한다.
                     _existing_status = user_res.data[0].get('status')
                     if is_edit_resubmission and _existing_status and _existing_status not in ("입장대기", "완료"):
                         target_status = _existing_status
-                        retry_cnt = user_res.data[0].get('retry_count', 1)  # 수정 재제출은 재시도 횟수에 포함하지 않음
 
                         # ✨ [추가됨] 수정 재제출로 '양식 닉네임'이 바뀌었다면, 이미 한 음성 녹음("오늘은 ○월 ○일 [옛 닉네임] 입니다")과
                         #   닉변 안내/음성분석 결과는 새 닉네임에 맞지 않으므로 나머지 진행 과정을 처음(음성대기)부터 다시 한다.
@@ -4119,7 +4232,7 @@ def handle_message(event):
                     prev = user_res.data[0]
                     prev_d = _load_details(prev.get('details'))
                     history = list(prev_d.get('history') or [])
-                    if not is_edit_resubmission:   # 같은 세션의 '수정 재제출'은 이력에 넣지 않음
+                    if new_entry:   # 수정 재제출/같은 날 다시 낸 것은 이력에 넣지 않음
                         history.append({
                             "at": current_date,
                             "nickname": prev.get('nickname'),
@@ -4148,7 +4261,8 @@ def handle_message(event):
                                 update_data_details["dup_clean"] = False
 
                 # 기존 입장일 기록에 이번 날짜를 콤마로 이어붙임 (덮어쓰지 않고 누적)
-                entry_date_to_save = f"{existing_entry_date},{current_date}" if existing_entry_date else current_date
+                # (수정 재제출이면 날짜를 더하지 않고, 같은 날짜는 한 번만 적는다)
+                entry_date_to_save = add_entry_date(existing_entry_date, None if (is_edit_resubmission and existing_entry_date) else current_date)
 
                 supabase.table('user_validations').upsert({
                     "user_id": user_id,
@@ -4202,9 +4316,14 @@ def handle_message(event):
 
                         # F열(입장일)도 덮어쓰지 않고 콤마로 이어붙여 누적
                         existing_entry_date_sheet = row_data[5].strip() if len(row_data) > 5 and row_data[5].strip() else ""
-                        entry_date_to_save_sheet = f"{existing_entry_date_sheet},{current_date}" if existing_entry_date_sheet else current_date
+                        new_entry_sheet = is_new_entry(prev_sheet_status, existing_entry_date_sheet, current_date, is_edit_resubmission)
+                        entry_date_to_save_sheet = add_entry_date(
+                            existing_entry_date_sheet, None if (is_edit_resubmission and existing_entry_date_sheet) else current_date)
+                        # H열 횟수는 DB와 같은 값으로 맞춘다(첫 입장 1, 재입장하면 2, 3 …). DB에 기록이 없을 때만 시트 값으로 센다.
+                        count_to_save = retry_cnt if db_existed else max(current_retry_count + (1 if new_entry_sheet else 0), 1)
+                        black_reason_sheet = row_data[6] if len(row_data) > 6 else ""   # 블랙사유는 지우지 않고 그대로 둔다
 
-                        update_data_basic = [nickname_to_save, gender, region, birth_year, user_id, entry_date_to_save_sheet, "", current_retry_count + 1]
+                        update_data_basic = [nickname_to_save, gender, region, birth_year, user_id, entry_date_to_save_sheet, black_reason_sheet, count_to_save]
                         validation_sheet.update(range_name=f'A{found_row_index}:H{found_row_index}', values=[update_data_basic])
                         validation_sheet.update(range_name=f'K{found_row_index}:L{found_row_index}', values=[[user_id, target_status]])
                         validation_sheet.update(range_name=f'M{found_row_index}:S{found_row_index}', values=[details_list])
