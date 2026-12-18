@@ -1568,16 +1568,18 @@ def calc_reentry_info(status, details, entry_date, retry_count):
 
 
 def format_reentry_line(status, details, entry_date, retry_count, prefix=""):
-    info = calc_reentry_info(status, details, entry_date, retry_count)
-    n = info["completed"]
-    est = " (과거 기록 기준 추정)" if info["estimated"] else ""
-    if info["in_progress"]:
-        if n == 0:
-            return f"{prefix}🆕 첫 인증입니다 (완료된 입장 기록 없음)"
-        return f"{prefix}🔁 입장 기록 {n}회 있음{est} · {n + 1}번째 인증 중"
-    if n <= 1:
-        return f"{prefix}🔁 첫 입장 완료 (재입장 기록 없음){est}"
-    return f"{prefix}🔁 입장 기록 {n}회 완료 (재입장 {n - 1}회){est}"
+    """몇 번째 인증인지. '완료' 처리를 빠뜨린 입장도 빠지지 않도록 서로 다른 입장일 수와 완료 기록 중 큰 값으로 센다.
+    (retry_count는 예전에 양식을 낼 때마다 올라가 부풀려진 값이 섞여 있어 쓰지 않는다)"""
+    in_progress = str(status or "").strip() not in COMPLETED_STATUSES
+    dates = _unique_entry_dates(entry_date)
+    cc = _load_details(details).get("completed_count")
+    recorded = int(cc) if str(cc if cc is not None else "").isdigit() else 0
+    nth = max(len(dates), recorded + 1, 1)
+    state = "인증 중" if in_progress else "입장 완료"
+    if nth == 1:
+        return f"{prefix}🆕 첫 인증입니다" if in_progress else f"{prefix}🔁 첫 입장 완료 (재입장 기록 없음)"
+    past = dates[:-1][-5:]
+    return f"{prefix}🔁 {nth}번째 {state} (재입장 {nth - 1}회)" + (f" · 이전 입장일: {', '.join(past)}" if past else "")
 
 
 def build_reentry_text_for_user(user_id):
@@ -1895,7 +1897,7 @@ def diff_with_previous(old_row, new):
 
     o_reg = re.sub(r"\s", "", str(old_row.get('region') or ''))
     n_reg = re.sub(r"\s", "", str(new.get('region') or ''))
-    if o_reg and o_reg != n_reg:
+    if o_reg and o_reg != n_reg and not same_region(o_reg, n_reg):
         lines.append(f"지역: {old_row.get('region')} → {new.get('region')}")
 
     for key, label in DIFF_DETAIL_FIELDS:
@@ -4279,7 +4281,9 @@ def handle_message(event):
                 }).execute()
                 save_success = True
 
-                if nick_changed_in_edit:
+                if nick_changed_in_edit or (db_existed and not is_edit_resubmission and target_status == "음성대기"):
+                    # ✨ 재입장 등으로 음성부터 새로 시작하면 지난번 분석 결과를 비운다(옛 결과가 이번 것처럼 보이지 않게).
+                    #   (대조에 쓰는 음성 원본/임베딩은 voice_profiles에 따로 있어 그대로 남는다)
                     # ✨ [추가됨] 옛 닉네임으로 녹음한 음성의 분석 상태/결과를 비워, 새 녹음 전에 '완료'로 통과되지 않게 한다.
                     # 저장(upsert)과 분리: 이 초기화가 실패해도 양식 저장/음성 멘트 발송에는 영향이 없도록 한다.
                     try:
@@ -5094,6 +5098,7 @@ def format_nickname_history(nickname):
     val_cols = ('user_id, nickname, gender, region, birth_year, status, entry_date, retry_count, '
                 'black_reason, details, voice_check_report, '
                 'voice_analysis_state, voice_analysis_result, voice_analysis_error, '
+                'voice_analysis_synced_at, voice_checked_at, '
                 'prev_nick, yadan_room')
     rows, partial = [], False
     try:
@@ -5226,20 +5231,12 @@ def format_nickname_history(nickname):
             shown_vp_keys.add((str(vp.get('user_id') or ''), str(vp.get('nickname') or ''), str(vp.get('source') or '')))
             extra = f" / 사유: {vp.get('black_reason')}" if vp.get('black_reason') else ""
             lines.append(f" - 🎙️ 음성DB: {_vp_kind(vp)}{extra}")
-        vr = str(r.get('voice_check_report') or '').strip()
-        # ✨ [추가됨] voice_check_report가 비어 있는 기록(기존 멤버 등록 등)은
-        # 저장된 자동분석 결과로 요약을 만들어 보여준다.
-        _vstate = r.get('voice_analysis_state')
-        if not vr and _vstate == "완료" and r.get('voice_analysis_result'):
-            vr = build_voice_check_report_text(
-                claimed_gender=r.get('gender'),
-                voice_result=drop_self_matches(r.get('voice_analysis_result'), uid),
-                claimed_nickname=r.get('nickname'),
-            )
-        elif not vr and _vstate == "에러":
+        # ✨ 저장해 둔 예전 요약 대신, 지금 저장된 분석 결과로 만든다.
+        vr, _when = current_voice_report(r, uid)
+        if r.get('voice_analysis_state') == "에러":
             vr = f"🔴 자동분석 오류: {r.get('voice_analysis_error') or '(사유 미상)'}"
-        elif not vr and _vstate == "처리중":
-            vr = "⏳ 자동분석 진행 중 (잠시 후 다시 확인해 주세요)"
+        elif vr and _when:
+            vr = f"(분석 시점 {_when})\n{vr}"
         if vr:
             lines.append(f" - 🎙️ 음성확인 요약:\n{vr[:700]}{'…' if len(vr) > 700 else ''}")
         out.append("\n".join(lines))
@@ -5252,6 +5249,26 @@ def format_nickname_history(nickname):
             out.append(f" - {vp.get('nickname') or '(닉네임 없음)'} / {_vp_kind(vp)} / 유저ID: {vp.get('user_id') or '-'}{extra}")
 
     return "\n".join(out)
+
+
+def current_voice_report(row, user_id):
+    """지금 저장된 분석 결과로 만든 요약. 반환: (요약, 분석 시각 'YYYY-MM-DD HH:MM').
+    voice_check_report는 신입이 '완료'를 입력해야 갱신되므로, 그대로 보여주면 재입장자의 예전 결과가 나올 수 있다."""
+    state, when = row.get('voice_analysis_state'), ""
+    try:
+        t = datetime.datetime.fromisoformat(str(row.get('voice_analysis_synced_at')).replace("Z", "+00:00"))
+        when = t.astimezone(datetime.timezone(datetime.timedelta(hours=9))).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        pass
+    if state == "완료" and row.get('voice_analysis_result'):
+        return build_voice_check_report_text(
+            claimed_gender=row.get('gender'), claimed_nickname=row.get('nickname'),
+            voice_result=drop_self_matches(row.get('voice_analysis_result'), user_id)), when
+    if state == "처리중":
+        return "⏳ 이번 음성을 분석하는 중입니다 (잠시 후 다시 확인해 주세요)", ""
+    if state == "에러":
+        return "(이번 음성은 분석하지 못했습니다 — 직접 들어보고 확인해 주세요)", ""
+    return str(row.get('voice_check_report') or "").strip(), str(row.get('voice_checked_at') or "")
 
 
 def format_voice_check_status(user_id):
@@ -5276,18 +5293,7 @@ def format_voice_check_status(user_id):
 
     row = res.data[0]
     status = row.get('status')
-    checked_at = row.get('voice_checked_at')
-    report = row.get('voice_check_report')
-
-    # ✅ [수정] voice_check_report가 아직 DB에 저장되지 못한 경우를 구제한다.
-    # voice_analysis_result(음성분석 서버가 저장한 원본 결과)가 있으면 그 자리에서 읽기 전용으로만
-    # 리포트 문자열을 재구성해서 보여준다 — DB에는 아무것도 쓰지 않는다.
-    if not report and row.get('voice_analysis_state') == "완료" and row.get('voice_analysis_result'):
-        report = build_voice_check_report_text(
-            claimed_gender=row.get('gender'),
-            voice_result=drop_self_matches(row.get('voice_analysis_result'), user_id),
-            claimed_nickname=row.get('nickname'),
-        )
+    report, checked_at = current_voice_report(row, user_id)
 
     # ✨ [추가됨] 자동분석 에러는 신입에게는 절대 보여주지 않고, 운영진이 'N번방 확인'을 했을 때만
     # 노출한다. voice_analysis_state는 신입의 답장 여부(status)와 무관하게 오디오 도착 시점부터
@@ -5323,7 +5329,9 @@ def format_voice_check_status(user_id):
         header = _after_voice_headers[status]
         lines = [header]
         if checked_at:
-            lines.append(f"- 확인 시점: {checked_at}")
+            lines.append(f"- 분석 시점: {checked_at}")
+            if status != "완료" and checked_at[:10] < (datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))) - datetime.timedelta(days=1)).strftime("%Y-%m-%d"):
+                lines.append("- ⚠️ 예전에 낸 음성의 결과입니다. 이번에 새로 녹음한 음성인지 확인해 주세요")
         if report:
             lines.append(f"- 확인 내용:\n{report}")
         else:
