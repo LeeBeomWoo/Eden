@@ -56,21 +56,15 @@ def forward_to_home(body, signature):
     """집 서버가 이벤트를 접수했으면 True. False면 이 서버(Vercel)가 직접 처리해야 한다."""
     if not HOME_BOT_URL or request.headers.get("X-Authbot-Forwarded"):
         return False
-    now = time.time()
-    if now >= _home_health["until"]:
-        try:
-            ok = requests.get(f"{HOME_BOT_URL}/healthz", timeout=(1.5, 1.5)).status_code == 200
-        except Exception:
-            ok = False
-        # 꺼져 있을 때 매번 기다리지 않도록 실패는 30초, 성공은 5초만 기억한다
-        _home_health.update(ok=ok, until=now + (5 if ok else 30))
-    if not _home_health["ok"]:
+    # 바로 전에 집 서버 전달이 실패했으면 잠깐(15초)은 기다리지 않고 직접 처리한다.
+    # (예전에는 healthz를 1.5초 안에 못 받으면 30초 동안 집에 안 보냈는데, 먼 거리라 가끔 늦어 메시지가 Vercel로 새었다)
+    if time.time() < _home_health["until"] and not _home_health["ok"]:
         return False
     # 응답이 늦거나 끊기면 한 번 더 보낸다. 집 서버가 webhookEventId로 중복을 걸러서 두 번 처리되지 않는다.
     maybe_received = False
     for attempt in (1, 2):
         try:
-            r = requests.post(f"{HOME_BOT_URL}/api", data=body.encode("utf-8"), timeout=(1.5, 2.5), headers={
+            r = requests.post(f"{HOME_BOT_URL}/api", data=body.encode("utf-8"), timeout=(4, 4), headers={
                 "Content-Type": "application/json", "X-Line-Signature": signature or "", "X-Authbot-Forwarded": "1"})
             if r.status_code == 200:
                 return True
@@ -80,7 +74,7 @@ def forward_to_home(body, signature):
             print(f"⚠️ 집 서버 응답 지연 {attempt}/2", flush=True)
         except Exception as e:
             print(f"⚠️ 집 서버 전달 실패 {attempt}/2: {type(e).__name__}", flush=True)
-    _home_health.update(ok=False, until=time.time() + 30)
+    _home_health.update(ok=False, until=time.time() + 15)
     # 이미 받았을 수 있으면 여기서 또 처리하지 않는다(답장이 두 번 나가는 것을 막음).
     print("→ 집 서버가 받은 것으로 간주" if maybe_received else "→ Vercel이 직접 처리", flush=True)
     return maybe_received
