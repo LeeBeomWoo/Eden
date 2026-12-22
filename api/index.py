@@ -10,6 +10,9 @@ import threading
 import traceback
 import queue
 import zlib
+import socket
+# 시간 제한 없이 보내는 요청(구글시트 등)이 영원히 멈추지 않게 기본 대기 시간을 둔다
+socket.setdefaulttimeout(40)
 import requests
 from contextlib import contextmanager
 from oauth2client.service_account import ServiceAccountCredentials
@@ -50,6 +53,9 @@ _home_health = {"ok": False, "until": 0.0}
 _home_queues = []
 _home_seen = {}
 _home_lock = threading.Lock()
+_home_busy = {}      # 대기열 번호 -> (처리 시작 시각, 스레드 id)
+_home_gen = []       # 대기열별 일꾼 세대 (멈춘 일꾼을 새 일꾼으로 바꿀 때 올린다)
+HOME_STUCK_SEC = 150
 
 
 def forward_to_home(body, signature):
@@ -93,14 +99,40 @@ def _log_event(e):
     print(f"📩 {e.get('type')} {kind} 방 …{room[-6:]} 유저 …{who[-27:] if ',' in who else who[-6:]}", flush=True)
 
 
-def _home_worker(q):
-    while True:
+def _home_worker(i, q, gen):
+    while _home_gen[i] == gen:
         body, signature = q.get()
+        _home_busy[i] = (time.time(), threading.get_ident())
         try:
             handler.handle(body, signature)
         except Exception as e:
             print(f"⚠️ 이벤트 처리 중 예외(무시하고 계속): {type(e).__name__}: {e}", flush=True)
             traceback.print_exc()
+        finally:
+            if _home_gen[i] == gen:
+                _home_busy.pop(i, None)
+
+
+def _start_home_worker(i):
+    threading.Thread(target=_home_worker, args=(i, _home_queues[i], _home_gen[i]), daemon=True).start()
+
+
+def _home_watchdog():
+    """한 이벤트가 너무 오래 걸리면(어딘가에서 멈춤) 어디서 멈췄는지 기록하고, 그 대기열에 새 일꾼을 붙여
+    뒤에 쌓인 메시지가 계속 처리되게 한다. (멈춘 일꾼은 나중에 풀리면 스스로 끝난다)"""
+    while True:
+        time.sleep(10)
+        for i, (t0, ident) in list(_home_busy.items()):
+            if time.time() - t0 < HOME_STUCK_SEC:
+                continue
+            frame = sys._current_frames().get(ident)
+            where = "".join(traceback.format_stack(frame)[-6:]) if frame else "(알 수 없음)"
+            print(f"⚠️ 처리 멈춤 감지: 대기열 {i}에서 {int(time.time() - t0)}초째 끝나지 않음 → 새 일꾼으로 교체 "
+                  f"(밀린 메시지 {_home_queues[i].qsize()}개)\n멈춘 곳:\n{where}", flush=True)
+            with _home_lock:
+                _home_gen[i] += 1
+                _home_busy.pop(i, None)
+                _start_home_worker(i)
 
 
 def enqueue_home(body, signature):
@@ -110,10 +142,11 @@ def enqueue_home(body, signature):
         return
     with _home_lock:
         if not _home_queues:
-            for _ in range(8):
-                q = queue.Queue()
-                threading.Thread(target=_home_worker, args=(q,), daemon=True).start()
-                _home_queues.append(q)
+            for i in range(8):
+                _home_queues.append(queue.Queue())
+                _home_gen.append(0)
+                _start_home_worker(i)
+            threading.Thread(target=_home_watchdog, daemon=True).start()
         key = ",".join(str(e.get("webhookEventId") or "") for e in events)
         if key.strip(",") and key in _home_seen:
             return   # LINE 재전송 등으로 같은 이벤트가 또 온 경우
@@ -4236,7 +4269,12 @@ def handle_message(event):
     # 📌 [핵심 검증 1] 1번 양식(FLIRTY) 제출 처리 (마지막 입장 유저만 작동)
     # 1:1/미등록 그룹은 제출자 각자 진행, 시트에 등록된 방은 마지막 입장 유저만 작동
     form_source, form_text = "", user_message
-    if not is_admin_room:
+    # 인증자(운영진)가 단톡에 올린 양식은 신입 양식이 아니다 (대신 써서 보여주거나 복사해 준 것) → 반응하지 않는다.
+    # 1:1 대화에서는 시험해 볼 수 있게 그대로 받는다.
+    skip_form = not is_admin_room and source_id != user_id and is_verifier(user_id)
+    if skip_form and looks_like_signup_form(user_message):
+        print(f"ℹ️ 인증자가 올린 양식이라 접수하지 않음: …{str(user_id)[-6:]}", flush=True)
+    if not is_admin_room and not skip_form:
         labeled = looks_like_signup_form(user_message)
         if labeled and sum(bool(x.strip()) for x in signup_form_values(parse_signup_form(user_message)).values()) < 3:
             # 항목 이름은 있는데 ':'을 지우고 적은 경우
@@ -4246,7 +4284,7 @@ def handle_message(event):
         elif not labeled:
             _t, form_source = natural_form_text(source_id, user_id, user_message)
             form_text = _t or user_message
-    if not is_admin_room and looks_like_signup_form(form_text):
+    if not is_admin_room and not skip_form and looks_like_signup_form(form_text):
         if not passes_form_gate(source_id, user_id):
             return
 
@@ -5040,6 +5078,11 @@ def handle_member_joined(event):
     for member in joined_members:
         user_id = member.user_id
         if not user_id:
+            continue
+
+        if is_verifier(user_id):
+            # 인증자(운영진)가 인증방에 들어온 것은 신입이 아니다 → 신입 추적 대상을 바꾸지 않고 환영 멘트도 안 보낸다.
+            print(f"ℹ️ 인증자 입장이라 신입으로 보지 않음: …{str(user_id)[-6:]}", flush=True)
             continue
 
         record_last_joined(source_id, user_id)   # ✨ 프로필 조회 성공/실패와 무관하게 '마지막 입장자'로 기록
