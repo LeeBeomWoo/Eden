@@ -10,9 +10,6 @@ import threading
 import traceback
 import queue
 import zlib
-import socket
-# 시간 제한 없이 보내는 요청(구글시트 등)이 영원히 멈추지 않게 기본 대기 시간을 둔다
-socket.setdefaulttimeout(40)
 import requests
 from contextlib import contextmanager
 from oauth2client.service_account import ServiceAccountCredentials
@@ -52,6 +49,7 @@ HOME_ASYNC = os.environ.get("HOME_ASYNC", "0") == "1"
 _home_health = {"ok": False, "until": 0.0}
 _home_queues = []
 _home_seen = {}
+_home_seen_ids = {}   # 받은 이벤트 하나하나의 ID (Vercel의 '받았나요?' 확인용)
 _home_lock = threading.Lock()
 _home_busy = {}      # 대기열 번호 -> (처리 시작 시각, 스레드 id)
 _home_gen = []       # 대기열별 일꾼 세대 (멈춘 일꾼을 새 일꾼으로 바꿀 때 올린다)
@@ -81,9 +79,18 @@ def forward_to_home(body, signature):
         except Exception as e:
             print(f"⚠️ 집 서버 전달 실패 {attempt}/2: {type(e).__name__}", flush=True)
     _home_health.update(ok=False, until=time.time() + 15)
-    # 이미 받았을 수 있으면 여기서 또 처리하지 않는다(답장이 두 번 나가는 것을 막음).
-    print("→ 집 서버가 받은 것으로 간주" if maybe_received else "→ Vercel이 직접 처리", flush=True)
-    return maybe_received
+    if maybe_received:
+        # 대답이 늦었다고 받았다고 단정하지 않는다. 집 서버에 실제로 받았는지 물어보고, 확인이 안 되면 직접 처리한다.
+        # (예전에는 '받은 것으로 간주'하고 넘겨서, 집이 못 받았을 때 메시지가 사라졌다)
+        ids = ",".join(str(e.get("webhookEventId") or "") for e in (json.loads(body).get("events") or []))
+        try:
+            got = requests.get(f"{HOME_BOT_URL}/seen", params={"ids": ids}, timeout=(2, 2)).text.strip() == "1"
+        except Exception:
+            got = False
+        print("→ 집 서버가 받은 것 확인" if got else "→ 집 서버가 못 받음, Vercel이 직접 처리", flush=True)
+        return got
+    print("→ Vercel이 직접 처리", flush=True)
+    return False
 
 
 def _log_event(e):
@@ -156,11 +163,25 @@ def enqueue_home(body, signature):
             except Exception:
                 pass
         _home_seen[key] = True
+        for e in events:
+            if e.get("webhookEventId"):
+                _home_seen_ids[e["webhookEventId"]] = True
+        while len(_home_seen_ids) > 4000:
+            _home_seen_ids.pop(next(iter(_home_seen_ids)))
         while len(_home_seen) > 2000:
             _home_seen.pop(next(iter(_home_seen)))
         src = events[0].get("source") or {}
         room = src.get("groupId") or src.get("roomId") or src.get("userId") or ""
         _home_queues[zlib.crc32(room.encode()) % len(_home_queues)].put((body, signature))
+
+
+@app.route("/seen")
+def home_seen():
+    """Vercel이 응답을 못 받았을 때, 이 이벤트들을 집 서버가 실제로 받았는지 알려준다."""
+    ids = [x for x in str(request.args.get("ids") or "").split(",") if x]
+    with _home_lock:
+        got = bool(ids) and all(x in _home_seen_ids for x in ids)
+    return ("1" if got else "0"), 200
 
 
 @app.route("/healthz")
@@ -362,6 +383,12 @@ json_key_dict = json.loads(json_key_str) if json_key_str else {}
 scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
 creds = ServiceAccountCredentials.from_json_keyfile_dict(json_key_dict, scope) if json_key_dict else None
 client = gspread.authorize(creds) if creds else None
+# 구글시트 요청이 대답 없이 영원히 멈추지 않게 대기 시간을 둔다 (이 연결에만 적용)
+try:
+    if client is not None and hasattr(client, "set_timeout"):
+        client.set_timeout(40)
+except Exception as _e:
+    print(f"ℹ️ 구글시트 대기 시간 설정 건너뜀: {_e}")
 
 # [Supabase 클라이언트 초기화]
 supabase_url = os.environ.get("SUPABASE_URL")
