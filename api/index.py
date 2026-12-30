@@ -2750,11 +2750,15 @@ def finalize_after_nickname_check(source_id, user_id, reply_token):
         _reply("음성 분석을 마무리하는 중이에요. 잠시 후 다시 \"완료\"라고 입력해 주세요.")
         return
 
-    # 3) 중복 '완료' 입력(웹훅 중복)에 대비해 '닉변대기 → 규정확인대기' 전환에 성공한 한 건만 처리
-    if not cas_update_status(user_id, "닉변대기", "규정확인대기", label="닉변 확인(규정확인대기 전환)"):
+    # 3) 동반 입장이면 먼저 관계를 묻는다 (/ㅇㅈ ㅋㅍㅎㅇ 멘트). 답에 따라 finalize_after_relation_answer 에서 이어간다.
+    #    멘트가 DB에 등록돼 있지 않으면 묻지 않고 예전 순서대로 진행한다.
+    ask_text = search_keyword(RELATION_ASK_KEYWORD) if has_companion(row.get('details')) else None
+    next_status = "관계확인대기" if ask_text else "규정확인대기"
+    # 중복 '완료' 입력(웹훅 중복)에 대비해 '닉변대기 → 다음 단계' 전환에 성공한 한 건만 처리
+    if not cas_update_status(user_id, "닉변대기", next_status, label=f"닉변 확인({next_status} 전환)"):
         return
-    sync_status_to_sheet(user_id, "규정확인대기")
-    print(f"[완료 처리] user_id={user_id} gate={gate} -> 규정확인대기")
+    sync_status_to_sheet(user_id, next_status)
+    print(f"[완료 처리] user_id={user_id} gate={gate} -> {next_status}")
 
     if gate == "ok":
         try:
@@ -2763,12 +2767,51 @@ def finalize_after_nickname_check(source_id, user_id, reply_token):
         except Exception as e:
             print(f"음성분석 결과 알림/저장 중 예외(무시): {e}")
 
+    if ask_text:
+        _reply(*split_for_line(ask_text))
+        return
+
     # 4) 내부규정 안내 → 신입이 "확인"을 입력하면 finalize_after_rules_confirm 에서 다음 단계 진행
     #    동반 입장(남녀 모두)이면 "완료"에 대한 같은 답장 안에서 동반 미클 조건을 먼저 보여준다.
     if has_companion(row.get('details')):
         _reply(COMPANION_NOTICE_TEXT, COMMUNITY_RULES_TEXT)
     else:
         _reply(COMMUNITY_RULES_TEXT)
+
+
+RELATION_ASK_KEYWORD = "ㅋㅍㅎㅇ"      # 동반 관계를 묻는 멘트 (/ㅇㅈ ㅋㅍㅎㅇ)
+RELATION_GUIDE_KEYWORD = "ㅋㅍㅈㄱ"    # 커플 관계일 때 먼저 보여줄 멘트 (/ㅇㅈ ㅋㅍㅈㄱ)
+# 이 말이 들어 있으면 커플 관계로 본다 (필요하면 여기에 낱말을 더 넣으면 됨)
+RELATION_COUPLE_RE = re.compile(r"커플|원픽|네토|부부|디엣|디에스|d\s*/?\s*s|주종|주인님?|연인|애인|남친|여친|남자\s*친구|여자\s*친구"
+                                r"|남편|아내|와이프|와잎|신랑|약혼|예비\s*부부|동거", re.I)
+
+
+def is_couple_relation(text):
+    return bool(RELATION_COUPLE_RE.search(str(text or "")))
+
+
+def finalize_after_relation_answer(source_id, user_id, text, reply_token):
+    """'관계확인대기'에서 신입이 관계를 답했을 때.
+    커플·원픽·네토·부부·디엣·주종 등 → /ㅇㅈ ㅋㅍㅈㄱ 멘트를 먼저 보여주고 이어서 동반 미클 조건 + 내부규정
+    그 외 → 바로 동반 미클 조건 + 내부규정. 처리했으면 True."""
+    t = str(text or "").strip()
+    if not t or len(t) > 80 or t.endswith("?") or re.search(r"뭐|무슨|어떤|어떻게|모르", t) and not is_couple_relation(t):
+        return False      # 질문이나 모르겠다는 말에는 넘어가지 않고 기다린다 (운영진이 도와줄 수 있게)
+    couple = is_couple_relation(t)
+    if not cas_update_status(user_id, "관계확인대기", "규정확인대기", label="동반 관계 답변(규정확인대기 전환)"):
+        return True
+    sync_status_to_sheet(user_id, "규정확인대기")
+    print(f"[동반 관계] user_id={user_id} 커플관계={couple} -> 규정확인대기", flush=True)
+    texts = []
+    if couple:
+        guide = search_keyword(RELATION_GUIDE_KEYWORD)
+        if guide:
+            texts += split_for_line(guide)
+        else:
+            print(f"⚠️ '{RELATION_GUIDE_KEYWORD}' 멘트가 DB에 없어 건너뜀", flush=True)
+    texts += [COMPANION_NOTICE_TEXT, COMMUNITY_RULES_TEXT]
+    send_reply_or_push(reply_token, source_id, [TextMessage(text=x) for x in texts[:5]])
+    return True
 
 
 def finalize_after_rules_confirm(source_id, user_id, reply_token):
@@ -3907,14 +3950,20 @@ def handle_message(event):
                     elif key_col is None or val_col is None:
                         sync_reports.append(f"• ⚠️ 멘트: 건너뜀 — '인증'/'출력' 열을 못 찾았습니다. 현재 헤더: {headers}")
                     else:
-                        _dedup = {}
-                        for row in ments_data:
+                        _dedup, _rows_of = {}, {}
+                        for _i, row in enumerate(ments_data, start=2):   # 시트 행 번호 (1행은 제목)
                             k_raw = str(row.get(key_col, '')).strip()
                             v_text = str(row.get(val_col, '')).strip()
                             if k_raw and v_text:
                                 for k in [x.strip() for x in k_raw.split(',') if x.strip()]:
                                     _dedup[k] = {"keyword": k, "reply_text": v_text}
+                                    _rows_of.setdefault(k, []).append(_i)
                         ments_records = list(_dedup.values())
+                        # 같은 키워드가 여러 줄에 있으면 맨 아래 줄 내용이 쓰인다 → 어떤 줄인지 알려준다
+                        _dups = [f"{k}({', '.join(map(str, r))}행 → {r[-1]}행 사용)" for k, r in _rows_of.items() if len(r) > 1]
+                        if _dups:
+                            sync_reports.append("• ⚠️ 멘트 키워드 중복: " + " / ".join(_dups[:10])
+                                                + (f" 외 {len(_dups) - 10}개" if len(_dups) > 10 else ""))
 
                         if not ments_records:
                             sync_reports.append("• ⚠️ 멘트: 건너뜀 — 인증/출력 값이 모두 빈 칸입니다")
@@ -4843,6 +4892,13 @@ def handle_message(event):
             finalize_after_nickname_check(source_id, user_id, event.reply_token)
             return
 
+    # 📌 [동반 관계] '관계확인대기'인 신입의 답 (어떤 말이든 관계 답으로 본다. 질문에는 기다림)
+    if not is_admin_room and not user_message.startswith("/") and user_message != ".":
+        if passes_last_joined_gate(source_id, user_id) and \
+                get_validation_row(user_id, "status").get('status') == "관계확인대기":
+            finalize_after_relation_answer(source_id, user_id, user_message, event.reply_token)
+            return
+
     # 📌 [핵심 검증 3] 신입이 규정 안내를 읽고 "확인" 입력 시 ('규정확인대기' 상태, 마지막 입장 유저만 작동)
     #   → 나이별 안내(20~23 신분증 / 40 이상 영통인증 / 그 외 기본)를 보내고 관리자검토대기로 전환
     if (not is_admin_room and not user_message.startswith("/")
@@ -4959,7 +5015,11 @@ def send_join_welcome(source_id, user_id, reply_token):
         # 상태가 닉변대기가 아니면 맞춰준다
         if last_status != "닉변대기":
             cas_update_status(user_id, last_status, "닉변대기", label="재입장 닉변대기 전환")
-    elif last_status == "규정확인대기":
+    elif last_status == "관계확인대기" and search_keyword(RELATION_ASK_KEYWORD):
+        welcome_message = f"🔄 {name_prefix}이전 대화가 [동반 관계 확인] 단계에서 끊겼어요.\n\n{search_keyword(RELATION_ASK_KEYWORD)}"
+    elif last_status in ("규정확인대기", "관계확인대기"):
+        if last_status != "규정확인대기":
+            cas_update_status(user_id, last_status, "규정확인대기", label="재입장 규정확인대기 전환")
         # 닉네임 변경 확인 후 [규정 확인] 단계에서 끊긴 경우 → 규정 안내를 다시 보내고 "확인"을 기다린다
         welcome_message = f"🔄 {name_prefix}이전 대화가 [규정 확인] 단계에서 끊겼어요.\n\n{COMMUNITY_RULES_TEXT}"
     # last_status가 "완료"이거나, 기록이 없거나, 위에서 안내문을 못 만든 경우 -> 처음 입장한 것처럼 1번 멘트부터 진행
@@ -5751,6 +5811,7 @@ def format_voice_check_status(user_id):
         "승인대기": "🎙️ 음성검증: ✅ 음성 파일 제출 완료 (운영진 최종 승인 대기 중)",
         "완료": "🎙️ 음성검증: ✅ 음성 파일 제출 + 운영진 최종 승인까지 완료",
         "닉변대기": "🎙️ 음성검증: ✅ 음성 파일 제출 완료 (신입 닉네임 변경 대기 중)",
+        "관계확인대기": "🎙️ 음성검증: ✅ 음성 확인 완료 (신입 동반 관계 답변 대기 중)",
         "규정확인대기": "🎙️ 음성검증: ✅ 음성 확인 완료 (신입 규정 확인 대기 중)",
         "헤르페스확인대기": "🎙️ 음성검증: ✅ 음성 확인 완료 (헤르페스 질문 답변 대기 중)",
         "퇴장대기": "🎙️ 음성검증: ✅ 음성 확인 완료 (퇴장 안내 발송됨, 신입 퇴장 대기 중)",
