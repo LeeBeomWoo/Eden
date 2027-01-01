@@ -1483,6 +1483,33 @@ def _unique_entry_dates(entry_date):
     return dates
 
 
+# 이 날짜 이전의 입장은 에덴·에로스 시절 입장, 이날부터는 재입장 의심으로 표시한다
+EDEN_ERA_END = datetime.date(2026, 11, 25)
+
+
+def _parse_entry_day(text):
+    m = re.search(r"(\d{2,4})\s*[.\-년]\s*(\d{1,2})\s*[.\-월]\s*(\d{1,2})", str(text or ""))
+    if not m:
+        return None
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    y = y + 2000 if y < 100 else y
+    try:
+        return datetime.date(y, mo, d)
+    except ValueError:
+        return None
+
+
+def last_entry_note(entry_date, status=None):
+    """'마지막 입장일 2026-03-02 (에덴 및 에로스 시절입장)' 형태의 안내. 입장일을 모르면 빈 문자열."""
+    days = [d for d in (_parse_entry_day(x) for x in _unique_entry_dates(entry_date)) if d]
+    if not days:
+        raw = str(entry_date or "").strip()
+        return f"마지막 입장일 {raw}" if raw else ""
+    last = max(days)
+    era = "에덴 및 에로스 시절입장" if last < EDEN_ERA_END else "재입장의심"
+    return f"마지막 입장일 {last.isoformat()} ({era})" + (f" · 상태 {status}" if status else "")
+
+
 def add_entry_date(existing, new_date):
     """입장일 목록에 날짜를 더한다. 이미 있는 날짜는 다시 적지 않고, 예전에 중복으로 쌓인 것도 함께 정리한다."""
     dates = _unique_entry_dates(existing)
@@ -3124,7 +3151,7 @@ def same_region(a, b):
 #   (시트에서 직접 고친 내용은 다음 갱신 때 덮어써지니, 고칠 내용은 코드에 반영한다)
 # ==========================================
 MANUAL_SHEET_NAME = "설명서"
-MANUAL_VERSION = "2026-12-31"
+MANUAL_VERSION = "2027-01-01"
 MANUAL_HEADER = ["구분", "기능 / 명령어", "쓰는 곳", "쓰는 사람", "설명"]
 MANUAL_ROWS = [
     # ── 신입 인증 흐름 ──
@@ -3140,6 +3167,9 @@ MANUAL_ROWS = [
     ["인증 흐름", "6. 동반 미클 조건 + 내부규정 → '확인'", "인증방", "신입", "동반이면 '남녀 동반 입장 시 미클 조건'을 먼저 보내고, 이어서 내부규정을 보낸다. 신입이 '확인'을 입력하면 나이별 안내(20~23세 신분증, 40세 이상 영통)를 보내고 운영진 확인 대기로 넘어간다."],
     ["인증 흐름", "답 알아듣기", "인증방", "자동", "'완료'·'확인'과 비슷한 말(넵 바꿨어요, 숙지했습니다 등)도 알아듣는다. 집 서버에서는 목록에 없는 말도 집 AI가 판단한다. 질문이나 '아직'에는 넘어가지 않는다."],
     ["인증 흐름", "재입장", "인증방", "자동", "중간에 나갔다 다시 들어오면 끊긴 단계부터 이어간다. 관리자방 리포트에 재입장 횟수와 이전 기록을 보여준다."],
+    ["관리자방 리포트", "중복 확인", "관리자방", "자동", "닉네임이 같은 기존 기록을 보여준다. 다른 LINE 계정의 기록이면 '다른 LINE 계정의 기록'이라고 표시하고 그 기록의 마지막 입장일과 상태를 함께 보여준다. '첫 인증/N번째 인증'은 같은 계정 기록으로만 센다."],
+    ["관리자방 리포트", "음성 대조", "관리자방", "자동", "기존 음성과 80% 이상(🟡·⚠️)이면 그 사람의 마지막 입장일을 함께 보여준다. 말한 시간이 2.5초보다 짧으면 동일인 경고를 내지 않는다(재녹음 권장)."],
+    ["관리자방 리포트", "입장일 표시", "관리자방", "자동", "마지막 입장일이 2026-11-25 이전이면 '에덴 및 에로스 시절입장', 그 뒤면 '재입장의심'이라고 옆에 붙는다."],
     # ── 인증방에서 쓰는 명령 ──
     ["인증방 명령", ".", "인증방", "기존 멤버", "그 방의 인증 진행 상태를 초기화한다. 신입은 양식부터 다시 낸다."],
     ["인증방 명령", "/ㅇㅈ 키워드 (/인증 키워드)", "어디서나", "누구나", "멘트 시트에 등록된 멘트를 보여준다. /ㅇㅈ 목록 은 전체 키워드 목록."],
@@ -4596,10 +4626,8 @@ def handle_message(event):
                         row_info = f"📍 [기존 DB 기록] ({', '.join(match_reasons)})\n - 기존정보: {rec_name} / {rec_year}년생 / {rec_gender} / {rec_region}"
                         if not is_id_matched:
                             # 닉네임만 같고 LINE 계정(유저ID)은 다른 기록 — 같은 닉을 쓰는 다른 사람이거나, 계정을 바꿔 다시 온 사람
-                            _last = str(row.get('entry_date') or '').strip()
-                            row_info += (f"\n - 👥 다른 LINE 계정의 기록입니다 (이 계정으로는 처음)"
-                                         + (f" · 마지막 입장일 {_last}" if _last else "")
-                                         + (f" · 상태 {row.get('status')}" if row.get('status') else ""))
+                            _note = last_entry_note(row.get('entry_date'), row.get('status'))
+                            row_info += "\n - 👥 다른 LINE 계정의 기록입니다 (이 계정으로는 처음)" + (f" · {_note}" if _note else "")
                         if rec_black:
                             row_info += f"\n - 💀 블랙사유: {rec_black}"
 
@@ -5406,6 +5434,15 @@ def format_voice_match_lines(matches, limit=VOICE_MATCH_DISPLAY_LIMIT, claimed_n
     sorted_matches = sorted(matches, key=lambda m: (m.get("similarity") or 0), reverse=True)
     shown = sorted_matches[:limit]
     lines = []
+    # 80% 이상으로 비슷한 기존 음성은 그 사람의 마지막 입장일도 함께 보여준다
+    entry_of = {}
+    close_ids = [str(m["user_id"]) for m in shown if m.get("user_id") and (m.get("similarity") or 0) >= VOICE_MATCH_WATCH_THRESHOLD]
+    if close_ids and supabase:
+        try:
+            res = supabase.table("user_validations").select("user_id, entry_date, status").in_("user_id", close_ids).execute()
+            entry_of = {str(r["user_id"]): r for r in (res.data or [])}
+        except Exception as e:
+            print(f"ℹ️ 음성 일치 대상 입장일 조회 실패(무시): {e}", flush=True)
     for m in shown:
         similarity = (m.get("similarity") or 0) * 100
         nickname = m.get("nickname", "알 수 없음")
@@ -5424,7 +5461,10 @@ def format_voice_match_lines(matches, limit=VOICE_MATCH_DISPLAY_LIMIT, claimed_n
         if (is_member and claimed_nickname and not same_name_note
                 and similarity >= VOICE_MATCH_ALERT_THRESHOLD * 100):
             same_name_note = " ← ⚠️ 다른 닉네임으로 재입장 의심"
-        lines.append(f"  {mark}[{kind}] 닉네임: {nickname} ({' / '.join(info_parts)}){same_name_note}")
+        _r = entry_of.get(str(m.get("user_id") or ""))
+        _note = last_entry_note(_r.get("entry_date")) if _r else ""
+        lines.append(f"  {mark}[{kind}] 닉네임: {nickname} ({' / '.join(info_parts)}){same_name_note}"
+                     + (f"\n     └ {_note}" if _note else ""))
     remaining = len(sorted_matches) - len(shown)
     if remaining > 0:
         lines.append(f"  (그 외 {remaining}건 더 있음 — 유사도 낮음, 생략)")
