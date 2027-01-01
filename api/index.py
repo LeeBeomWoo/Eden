@@ -4594,6 +4594,12 @@ def handle_message(event):
                         if same_region(rec_region, region): match_score += 1
 
                         row_info = f"📍 [기존 DB 기록] ({', '.join(match_reasons)})\n - 기존정보: {rec_name} / {rec_year}년생 / {rec_gender} / {rec_region}"
+                        if not is_id_matched:
+                            # 닉네임만 같고 LINE 계정(유저ID)은 다른 기록 — 같은 닉을 쓰는 다른 사람이거나, 계정을 바꿔 다시 온 사람
+                            _last = str(row.get('entry_date') or '').strip()
+                            row_info += (f"\n - 👥 다른 LINE 계정의 기록입니다 (이 계정으로는 처음)"
+                                         + (f" · 마지막 입장일 {_last}" if _last else "")
+                                         + (f" · 상태 {row.get('status')}" if row.get('status') else ""))
                         if rec_black:
                             row_info += f"\n - 💀 블랙사유: {rec_black}"
 
