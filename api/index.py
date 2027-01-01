@@ -3151,7 +3151,7 @@ def same_region(a, b):
 #   (시트에서 직접 고친 내용은 다음 갱신 때 덮어써지니, 고칠 내용은 코드에 반영한다)
 # ==========================================
 MANUAL_SHEET_NAME = "설명서"
-MANUAL_VERSION = "2027-01-01"
+MANUAL_VERSION = "2027-01-01b"
 MANUAL_HEADER = ["구분", "기능 / 명령어", "쓰는 곳", "쓰는 사람", "설명"]
 MANUAL_ROWS = [
     # ── 신입 인증 흐름 ──
@@ -3167,6 +3167,7 @@ MANUAL_ROWS = [
     ["인증 흐름", "6. 동반 미클 조건 + 내부규정 → '확인'", "인증방", "신입", "동반이면 '남녀 동반 입장 시 미클 조건'을 먼저 보내고, 이어서 내부규정을 보낸다. 신입이 '확인'을 입력하면 나이별 안내(20~23세 신분증, 40세 이상 영통)를 보내고 운영진 확인 대기로 넘어간다."],
     ["인증 흐름", "답 알아듣기", "인증방", "자동", "'완료'·'확인'과 비슷한 말(넵 바꿨어요, 숙지했습니다 등)도 알아듣는다. 집 서버에서는 목록에 없는 말도 집 AI가 판단한다. 질문이나 '아직'에는 넘어가지 않는다."],
     ["인증 흐름", "재입장", "인증방", "자동", "중간에 나갔다 다시 들어오면 끊긴 단계부터 이어간다. 관리자방 리포트에 재입장 횟수와 이전 기록을 보여준다."],
+    ["관리자방 리포트", "/O번방 확인 리포트 모양", "관리자방", "인증자", "첫 줄에 색·결론·닉네임(년생 성별 지역). 문제가 있을 때만 '🚨 확인할 것'에 모아 보여주고(블랙·다른 계정·성별 불일치·비슷한 음성·짧은 녹음 등), 이어서 신청 정보·음성·기존 기록 순. 마지막 줄 '🔎 더 볼 명령어'에 추가로 확인할 명령어(/닉네임 확인, /ㅇㅅㅇㅈ 등)를 보여준다."],
     ["관리자방 리포트", "중복 확인", "관리자방", "자동", "닉네임이 같은 기존 기록을 보여준다. 다른 LINE 계정의 기록이면 '다른 LINE 계정의 기록'이라고 표시하고 그 기록의 마지막 입장일과 상태를 함께 보여준다. '첫 인증/N번째 인증'은 같은 계정 기록으로만 센다."],
     ["관리자방 리포트", "음성 대조", "관리자방", "자동", "기존 음성과 80% 이상(🟡·⚠️)이면 그 사람의 마지막 입장일을 함께 보여준다. 말한 시간이 2.5초보다 짧으면 동일인 경고를 내지 않는다(재녹음 권장)."],
     ["관리자방 리포트", "입장일 표시", "관리자방", "자동", "마지막 입장일이 2026-11-25 이전이면 '에덴 및 에로스 시절입장', 그 뒤면 '재입장의심'이라고 옆에 붙는다."],
@@ -4417,6 +4418,16 @@ def handle_message(event):
                             txt = f"⚠️ [{room_name_input}]\n기존 방문/블랙리스트 이력이 있는 유저가 방금 입장했습니다!\n(현재 상대방이 양식을 입력 중입니다)"
                         else:
                             txt = f"⏳ [{room_name_input}]\n완전한 신규 유저가 현재 양식을 입력 중입니다.\n✅ 현재까지 특이사항(기존 방문/블랙 이력) 없음"
+                    elif status == 'form_submitted' and rs.get('dup') is not None and rs.get('form'):
+                        # ✨ 새 리포트: 결론·확인할 것을 맨 위에, 반복 문구와 세부 수치는 줄인 형식
+                        try:
+                            txt = render_compact_report(rs, tracked_user_id)
+                            _cn = format_nick_conflict_note(tracked_user_id) if tracked_user_id else ""
+                            return txt + (f"\n\n{_cn}" if _cn else "")
+                        except Exception as _re:
+                            print(f"⚠️ 새 리포트 만들기 실패 → 예전 형식: {type(_re).__name__}: {_re}", flush=True)
+                            traceback.print_exc()
+                            txt = rs.get('report', f"[{room_name_input}] 양식이 접수되었습니다.")
                     elif status == 'form_submitted':
                         txt = rs.get('report', f"[{room_name_input}] 양식이 접수되었습니다.")
                     elif status == 'pending_friend':
@@ -4561,6 +4572,9 @@ def handle_message(event):
         # (재제출 때는 '방금 전 내가 저장한 기록'을 검증에서 제외하는데, user_id가 PK라 과거 기록이
         #  이미 그 행으로 덮어써져 있어서, 그대로 두면 재입장/중복 이력이 통째로 사라져 '신규'로 판정됨)
         id_match_lines = []   # 이번 검사에서 '유저ID 일치'로 잡힌 기록 상세
+        dup_items = []        # ✨ 새 리포트용: 위 기록들을 항목별로 정리한 것
+        id_match_items = []
+        prior_id_items = list(current_room_state.get('prior_id_items') or []) if is_edit_resubmission else []
         id_match_level = 0    # 그중 가장 높은 경고 수준
         prior_id_lines = list(current_room_state.get('prior_id_lines') or []) if is_edit_resubmission else []
         # ✨ [변경됨] 3.5(🟠) 같은 소수 단계를 쓰므로 int → float
@@ -4661,6 +4675,13 @@ def handle_message(event):
                         if rec_id:
                             seen_validation_uids.add(rec_id)
                         found_duplicates.append(row_info)
+                        _item = {"t": "rec", "name": rec_name, "year": rec_year, "gender": rec_gender, "region": rec_region,
+                                 "id": is_id_matched, "nick": is_name_matched, "score": match_score, "black": rec_black,
+                                 "details": detail_lines[:4], "diff": (diff_lines if is_id_matched else []),
+                                 "critical": bool(diff_critical), "status": str(row.get('status') or ""),
+                                 "entry": last_entry_note(row.get('entry_date')),
+                                 "voice": ("블랙 음성" if linked_vp and linked_vp.get('source') != 'new_member' else "음성 있음" if linked_vp else "")}
+                        dup_items.append(_item)
 
                         current_level = 0
                         if is_name_matched:
@@ -4677,6 +4698,7 @@ def handle_message(event):
 
                         if is_id_matched:
                             id_match_lines.append(row_info)
+                            id_match_items.append(_item)
                             id_match_level = max(id_match_level, current_level)
 
                         if current_level > highest_alert_level:
@@ -4710,12 +4732,14 @@ def handle_message(event):
                     vp_kind = "블랙리스트 음성 등록" if vp_is_black else "신입 음성인증"
                     vp_line = f"🎙️ [음성DB 기록] ({', '.join(vp_reasons)})\n - 음성DB정보: {vp_name or '(닉네임 없음)'} / {vp_kind}"
                     found_duplicates.append(vp_line)
+                    dup_items.append({"t": "vp", "name": vp_name, "id": vp_id_matched, "black": vp_is_black})
 
                     if vp_is_black: vp_level = 5
                     elif vp_id_matched: vp_level = 3
                     else: vp_level = 1
                     if vp_id_matched:
                         id_match_lines.append(vp_line)
+                        id_match_items.append({"t": "vp", "name": vp_name, "id": True, "black": vp_is_black})
                         id_match_level = max(id_match_level, vp_level)
                     if vp_level > highest_alert_level:
                         highest_alert_level = vp_level
@@ -4735,6 +4759,7 @@ def handle_message(event):
                     for _pn in _pn_cands:
                         for _line in find_nickname_conflicts(_pn, user_id):
                             found_duplicates.append(f"📍 [쓰던닉 '{_pn}' 조회]\n{_line}")
+                            dup_items.append({"t": "prev", "nick": _pn, "text": _line})
                             if highest_alert_level < 2:
                                 highest_alert_level = 2
                                 alert_status_text, color_emoji = "⚠️ [황색 경고] 쓰던닉과 일치하는 기존 기록", "🟡"
@@ -4742,6 +4767,7 @@ def handle_message(event):
                 if is_edit_resubmission and (prior_id_lines or prior_id_level > 0):
                     carried_level = max(prior_id_level, 3)
                     found_duplicates = prior_id_lines + found_duplicates
+                    dup_items = prior_id_items + dup_items
                     if carried_level > highest_alert_level:
                         highest_alert_level = carried_level
                         # ✨ [변경됨] 🟠(3.5) 단계도 수정 재제출 때 사라지지 않도록 이어받는다.
@@ -4961,6 +4987,13 @@ def handle_message(event):
                 state_data = {"user_id": user_id, "status": "form_submitted", "report": clean_report}
 
             state_data["prior_id_lines"] = (prior_id_lines + id_match_lines)[:5]
+            state_data["prior_id_items"] = (prior_id_items + id_match_items)[:5]
+            # ✨ 새 리포트(/N번방 확인)용 정리된 정보
+            state_data["dup"] = {"level": highest_alert_level if alert_text else 0, "items": dup_items[:8],
+                                 "checked": bool(dup_check_ok)}
+            state_data["form"] = {"nickname": nickname, "birth_year": birth_year, "gender": gender, "region": region,
+                                  "marriage": marriage, "yadan": yadan, "yadan_room": yadan_room, "prev_nick": prev_nick,
+                                  "inviter": inviter, "companion": companion, "form_note": form_note}
             state_data["prior_id_level"] = max(prior_id_level, id_match_level)
 
             # ✨ /인증멈춤용 정보: 수정 재제출이면 처음 제출 때 기록해 둔 값을 그대로 이어받는다.
@@ -5906,6 +5939,205 @@ def current_voice_report(row, user_id):
     if state == "에러":
         return "(이번 음성은 분석하지 못했습니다 — 직접 들어보고 확인해 주세요)", ""
     return str(row.get('voice_check_report') or "").strip(), str(row.get('voice_checked_at') or "")
+
+
+# ==========================================
+# ✨ 새 관리자 리포트 (/N번방 확인) — 결론과 확인할 것을 맨 위에, 반복 문구와 세부 수치는 줄인 형식
+# ==========================================
+_REPORT_LEVEL = {5: ("⚫", "블랙 의심"), 4: ("🔴", "적색 경고"), 3.5: ("🟠", "성별/년생 변경"),
+                 3: ("🟪", "같은 계정 재입장"), 2: ("🟡", "황색 경고"), 1: ("🟦", "닉네임 일치"), 0: ("🟢", "이상 없음")}
+_VOICE_STEP = {"음성대기": "음성 미제출", "음성확인중": "음성 확인 중", "분석중": "분석 중", "닉변대기": "닉네임 변경 대기",
+               "관계확인대기": "동반 관계 답변 대기", "규정확인대기": "규정 확인 대기", "헤르페스확인대기": "헤르페스 질문 대기",
+               "관리자검토대기": "운영진 확인 대기", "승인대기": "운영진 승인 대기", "퇴장대기": "퇴장 대기", "완료": "인증 완료"}
+
+
+def _short_year(y):
+    y = re.sub(r"\D", "", str(y or ""))
+    return y[-2:] if y else "?"
+
+
+def _pct(m):
+    return (m.get("similarity") or 0) * 100
+
+
+def render_compact_report(rs, user_id):
+    f = rs.get("form") or {}
+    dup = rs.get("dup") or {}
+    items = dup.get("items") or []
+    level = dup.get("level") or 0
+    alerts, more_cmds = [], []
+
+    def cmd(c):
+        if c and c not in more_cmds:
+            more_cmds.append(c)
+
+    # ── 기존 기록에서 확인할 것 ──
+    recs = [it for it in items if it.get("t") == "rec"]
+    for it in items:
+        t = it.get("t")
+        if t == "rec":
+            if it.get("black"):
+                alerts.append(f"• 💀 블랙 기록: {it.get('name')} — {it['black']}")
+            elif it.get("id"):
+                alerts.append("• 같은 계정으로 다시 왔어요")
+                if it.get("diff"):
+                    alerts.append("   └ 달라진 것: " + " / ".join(str(d).strip("- ").strip() for d in it["diff"][:3])
+                                  + (" ⚠️" if it.get("critical") else ""))
+                continue
+            elif it.get("score") == 3:
+                alerts.append("• 닉네임·정보 모두 같은 다른 계정 있음")
+            else:
+                alerts.append(f"• 같은 닉네임의 다른 계정 ({'정보 일부 같음' if it.get('score') else '정보는 다름'})")
+            if it.get("entry"):
+                alerts.append(f"   └ {it['entry'].replace('에덴 및 에로스 시절입장', '에덴·에로스 시절').replace('마지막 입장일', '마지막 입장')}")
+            cmd(f"/{it.get('name')} 확인")
+        elif t == "vp":
+            if it.get("black"):
+                alerts.append(f"• 💀 블랙 음성 기록: {it.get('name') or '(닉네임 없음)'}")
+                cmd(f"/{it.get('name')} 확인" if it.get("name") else "")
+            elif it.get("id"):
+                alerts.append("• 같은 계정의 예전 음성 기록 있음")
+        elif t == "prev":
+            alerts.append(f"• 쓰던닉 '{it.get('nick')}'의 기존 기록 있음")
+            cmd(f"/{it.get('nick')} 확인")
+    if f.get("form_note"):
+        alerts.append(f"• 양식 확인 필요: {f['form_note']}")
+
+    # ── 음성 ──
+    row = {}
+    if supabase and user_id:
+        res = supabase_execute(lambda: supabase.table('user_validations').select(
+            'status, gender, nickname, voice_checked_at, voice_check_report, voice_analysis_state, voice_analysis_result, '
+            'voice_analysis_error, voice_analysis_synced_at, details, entry_date, retry_count').eq('user_id', user_id).execute(),
+            label="새 리포트 조회")
+        row = (res.data[0] if res and res.data else {}) or {}
+    status = row.get("status")
+    vstate = row.get("voice_analysis_state")
+    vr = row.get("voice_analysis_result") if vstate == "완료" else None
+    if isinstance(vr, str):
+        try:
+            vr = json.loads(vr)
+        except Exception:
+            vr = None
+    voice_lines = []
+    if status in (None, "", "입장대기", "음성대기"):
+        voice_lines.append("⏳ 아직 음성을 안 보냈어요")
+    elif vstate == "처리중" and not _voice_analysis_is_stale(row):
+        voice_lines.append("⏳ 분석 중이에요 (잠시 후 다시 확인)")
+    elif vstate == "에러" or _voice_analysis_is_stale(row):
+        alerts.append("• 🔴 음성 자동분석 실패 — 직접 들어보고 확인")
+        voice_lines.append(f"분석 실패: {row.get('voice_analysis_error') or '멈춤'}")
+    elif isinstance(vr, dict) and not vr.get("error"):
+        vr = drop_self_matches(vr, user_id)
+        est = vr.get("estimated_gender")
+        claimed = _GENDER_NORM_MAP.get(str(f.get("gender") or row.get("gender") or "").strip())
+        sig = vr.get("gender_signals") or {}
+        fem = sig.get("deep_female_pct", sig.get("embedding_female_pct"))
+        if est and claimed and est != claimed:
+            alerts.append(f"• 음성 성별이 {est}로 나옴 (신청 {claimed})" + (f" — 여성확률 {fem}%" if fem is not None else ""))
+            g_txt = f"성별 {est} ⚠️ (신청 {claimed})"
+        elif est:
+            g_txt = f"성별 {est} ✅"
+        else:
+            g_txt = "성별 판단 어려움"
+        tl = vr.get("tamper_level")
+        if tl and tl != "낮음":
+            alerts.append(f"• 기계 변조 의심 {tl}" + (f" ({' + '.join(vr.get('tamper_notes') or [])})" if vr.get("tamper_notes") else ""))
+        ap = vr.get("autotune_probability")
+        if ap is not None and ap >= AUTOTUNE_ALERT_THRESHOLD:
+            alerts.append(f"• 오토튠/피치보정 의심 {ap:.0f}%")
+        short = bool(vr.get("low_quality"))
+        if short:
+            alerts.append(f"• 녹음이 {vr.get('speech_sec')}초로 짧아요 — 재녹음 권장")
+            cmd("/ㅇㅅㅇㅈ (재녹음 요청)")
+        voice_lines.append(g_txt + (f" · 변조 {tl}" if tl else ""))
+        matches = sorted(vr.get("matches") or [], key=_pct, reverse=True)
+        close = [m for m in matches if _pct(m) >= VOICE_MATCH_WATCH_THRESHOLD * 100]
+        if short:
+            voice_lines.append("비슷한 음성: 녹음이 짧아 비교 생략")
+        elif close:
+            ids = [str(m["user_id"]) for m in close if m.get("user_id")]
+            entry_of = {}
+            if ids and supabase:
+                try:
+                    r2 = supabase.table("user_validations").select("user_id, entry_date").in_("user_id", ids).execute()
+                    entry_of = {str(x["user_id"]): x for x in (r2.data or [])}
+                except Exception as e:
+                    print(f"ℹ️ 음성 일치 대상 입장일 조회 실패(무시): {e}", flush=True)
+            parts = []
+            for m in close[:3]:
+                strong = _pct(m) >= VOICE_MATCH_ALERT_THRESHOLD * 100
+                mark = "⚠️" if strong else "🟡"
+                black = not _match_is_member(m)
+                name = m.get("nickname") or "알 수 없음"
+                parts.append(f"{name} {_pct(m):.1f}% {mark}")
+                head = "• 💀 블랙 음성과 비슷" if black else "• 음성 비슷"
+                alerts.append(f"{head}: {name} {_pct(m):.1f}% {mark}")
+                _e = entry_of.get(str(m.get("user_id") or ""))
+                _note = last_entry_note(_e.get("entry_date")) if _e else ""
+                if _note:
+                    alerts.append(f"   └ {_note.replace('에덴 및 에로스 시절입장', '에덴·에로스 시절').replace('마지막 입장일', '마지막 입장')}")
+                cmd(f"/{name} 확인")
+            voice_lines.append("비슷한 음성: " + " / ".join(parts))
+        elif matches:
+            voice_lines.append(f"비슷한 음성 없음 (최고 {_pct(matches[0]):.1f}%)")
+        else:
+            voice_lines.append("비슷한 음성 없음")
+        if vr.get("match_error"):
+            alerts.append("• ⚠️ 음성 대조 실패 — 직접 확인 필요")
+        if vr.get("save_error"):
+            alerts.append("• ⚠️ 음성 저장 실패 — 재확인 필요")
+    else:
+        old = str(row.get("voice_check_report") or "").strip()
+        voice_lines.append(old if old else "(자동분석 기록 없음)")
+    if status in _VOICE_STEP and status not in ("음성대기",):
+        voice_lines.append(f"진행: {_VOICE_STEP[status]}")
+    checked = str(row.get("voice_checked_at") or "")
+    if status not in ("완료",) and checked[:10] and checked[:10] < (datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))) - datetime.timedelta(days=1)).strftime("%Y-%m-%d"):
+        alerts.append("• 예전에 낸 음성의 결과예요 — 이번에 새로 녹음했는지 확인")
+
+    # ── 조립 ──
+    if level == 0 and any(a.startswith("• 💀") for a in alerts):
+        level = 5
+    color, label = _REPORT_LEVEL.get(level, _REPORT_LEVEL[0])
+    if level == 0 and alerts:
+        color, label = "🟡", "확인 필요"
+    if not dup.get("checked", True):
+        alerts.insert(0, "• ⚠️ 중복/블랙 조회 실패 — 직접 확인 필요")
+    bar = "━━━━━━━━━━━━━━"
+    out = [f"{color} {label} · {f.get('nickname')} ({_short_year(f.get('birth_year'))} {f.get('gender')} {f.get('region')})", bar]
+    if alerts:
+        out += ["🚨 확인할 것"] + alerts + [""]
+    info1 = [x for x in [
+        str(f.get("marriage") or "").strip(),
+        (f"야방 {f.get('yadan')}" + (f"({f.get('yadan_room')})" if str(f.get('yadan_room') or '').strip() and not _is_none_word(f.get('yadan_room')) else "")) if str(f.get("yadan") or "").strip() else "",
+        f"동반 {f.get('companion')}" if str(f.get("companion") or "").strip() else ""] if x]
+    out.append("📋 신청 정보")
+    if info1:
+        out.append(" · ".join(info1))
+    if str(f.get("prev_nick") or "").strip() and not _is_none_word(f.get("prev_nick")):
+        out.append(f"쓰던닉: {f['prev_nick']}")
+    if str(f.get("inviter") or "").strip():
+        out.append(f"초대: {f['inviter']}")
+    out += ["", "🎙️ 음성"] + voice_lines
+    if recs:
+        out += ["", "📂 기존 기록" + (" (다른 계정)" if all(not r.get("id") for r in recs) else "")]
+        for r in recs[:3]:
+            tag = "" if all(not x.get("id") for x in recs) else (" (같은 계정)" if r.get("id") else " (다른 계정)")
+            out.append(f"{r.get('name')} / {_short_year(r.get('year'))} / {r.get('gender')} / {r.get('region')}"
+                       + (f" · {r['status']}" if r.get("status") else "") + tag)
+            if r.get("details"):
+                out.append(" · ".join(r["details"][:3]))
+    out.append(bar)
+    reentry = format_reentry_line(row.get('status'), row.get('details'), row.get('entry_date'), row.get('retry_count')) if row \
+        else build_reentry_text_for_user(user_id)
+    if "첫 인증" in reentry and any(not r.get("id") for r in recs):
+        reentry = "🆕 이 계정으로 첫 인증"
+    out.append(reentry.replace("🆕 첫 인증입니다 (이전 기록 없음)", "🆕 첫 인증").replace("🆕 첫 인증입니다", "🆕 첫 인증"))
+    more_cmds = [c for c in more_cmds if c]
+    if more_cmds:
+        out.append("🔎 더 볼 명령어: " + " · ".join(more_cmds[:4]))
+    return "\n".join(out)
 
 
 def format_voice_check_status(user_id):
